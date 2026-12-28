@@ -384,7 +384,7 @@ def describe_safety(data: Dict[str, Any], environment: str, can_change: bool = F
     if off:
         card.lines.append((f"Off: {', '.join([off[0]] + [name.lower() for name in off[1:]])}", 'muted'))
     if card.problem and can_change:
-        card.action = ("Neutralize...", 'shield', NEUTRALIZE)
+        card.action = ("Review and Neutralize...", 'shield', NEUTRALIZE)
     elif card.problem:
         card.lines.append(("To neutralize it here, allow restores in the connection", 'muted'))
     return card

@@ -9,9 +9,10 @@ import json
 import re
 import shlex
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from .backup_restore import OdooBench
 
@@ -360,18 +361,36 @@ _TABLES = (
 def _read_database(tool: OdooBench, config: Dict[str, Any], ssh, status: ServerStatus):
     """Read the database into status."""
     try:
-        columns = _read_columns(tool, config, ssh)
+        columns = read_columns(tool, config, ssh)
         status.is_odoo = 'ir_module_module.state' in columns
         queries = _build_queries(columns)
         status.sections = list(queries)
-        status.database, _ = _run_queries(tool, config, ssh, queries)
+        status.database, _ = run_queries(tool, config, ssh, queries)
     except Exception as e:
         status.database_error = str(e).strip() or type(e).__name__
 
 
-def _read_columns(tool: OdooBench, config: Dict[str, Any], ssh) -> set:
-    """Get the columns of the tables that are looked at, as table.column."""
-    names = ", ".join(f"'{table}'" for table in _TABLES)
+@contextmanager
+def database_ssh(tool: OdooBench, config: Dict[str, Any]):
+    """Give the SSH connection for database queries, or None if there is none. Closes it afterwards."""
+    ssh = None
+    if config.get('use_ssh'):
+        try:
+            ssh = tool._get_ssh_client(
+                tool.conn_manager.get_ssh_connection(config['ssh_connection_id']), timeout=10
+            )
+        except Exception as e:
+            raise Exception(f"SSH login failed: {e or type(e).__name__}") from e
+    try:
+        yield ssh
+    finally:
+        if ssh:
+            ssh.close()
+
+
+def read_columns(tool: OdooBench, config: Dict[str, Any], ssh, tables: Iterable[str] = _TABLES) -> set:
+    """Get the columns that these tables have, as table.column."""
+    names = ", ".join(f"'{table}'" for table in tables)
     code, output, error = tool._run_psql(
         config,
         # Not information_schema, which hides tables that this login may not read
@@ -385,7 +404,7 @@ def _read_columns(tool: OdooBench, config: Dict[str, Any], ssh) -> set:
     return set(output.split())
 
 
-def _run_queries(tool: OdooBench, config: Dict[str, Any], ssh, queries: Dict[str, str]) -> tuple:
+def run_queries(tool: OdooBench, config: Dict[str, Any], ssh, queries: Dict[str, str]) -> tuple:
     """Run queries that return one row each. Returns the rows by name, and the error messages.
 
     A query that fails does not stop the others. Its row is missing.
@@ -418,23 +437,29 @@ def get_stuck_work(tool: OdooBench, config: Dict[str, Any]) -> List[Dict[str, An
     Each has kind ('email' or 'job'), state, age in seconds, title, target (recipients or
     channel), error and details.
     """
-    ssh = None
-    if config.get('use_ssh'):
-        try:
-            ssh = tool._get_ssh_client(
-                tool.conn_manager.get_ssh_connection(config['ssh_connection_id']), timeout=10
-            )
-        except Exception as e:
-            raise Exception(f"SSH login failed: {e or type(e).__name__}") from e
-    try:
-        queries = _build_stuck_queries(_read_columns(tool, config, ssh))
-        rows, error = _run_queries(tool, config, ssh, queries)
-    finally:
-        if ssh:
-            ssh.close()
+    with database_ssh(tool, config) as ssh:
+        queries = _build_stuck_queries(read_columns(tool, config, ssh))
+        rows, error = run_queries(tool, config, ssh, queries)
     if len(rows) < len(queries):
         raise Exception(error.strip() or "The database did not answer in time.")
     return sorted((item for row in rows.values() for item in row['items']), key=lambda item: item['age'] or 0)
+
+
+def describe_email(columns: set) -> tuple:
+    """Get SQL for the subject and the recipients of an email, and the join that they need."""
+    recipients = "mail_mail.email_to" if 'mail_mail.email_to' in columns else "NULL"
+    if {'mail_mail_res_partner_rel.mail_mail_id', 'mail_mail_res_partner_rel.res_partner_id',
+            'res_partner.email'} <= columns:
+        recipients = (
+            f"concat_ws(', ', nullif({recipients}, ''), (SELECT string_agg(p.email, ', ') FROM res_partner p"
+            " JOIN mail_mail_res_partner_rel r ON r.res_partner_id = p.id WHERE r.mail_mail_id = mail_mail.id))"
+        )
+    if {'mail_message.subject', 'mail_message.id', 'mail_mail.mail_message_id'} <= columns:
+        return (
+            "mail_message.subject", recipients,
+            "LEFT JOIN mail_message ON mail_message.id = mail_mail.mail_message_id",
+        )
+    return "NULL", recipients, ""
 
 
 def _build_stuck_queries(columns: set) -> Dict[str, str]:
@@ -447,17 +472,7 @@ def _build_stuck_queries(columns: set) -> Dict[str, str]:
 
     queries = {}
     if 'mail_mail.state' in columns and 'mail_mail.create_date' in columns:
-        recipients = optional('mail_mail', 'email_to')
-        if {'mail_mail_res_partner_rel.mail_mail_id', 'mail_mail_res_partner_rel.res_partner_id',
-                'res_partner.email'} <= columns:
-            recipients = (
-                f"concat_ws(', ', nullif({recipients}, ''), (SELECT string_agg(p.email, ', ') FROM res_partner p"
-                " JOIN mail_mail_res_partner_rel r ON r.res_partner_id = p.id WHERE r.mail_mail_id = mail_mail.id))"
-            )
-        subject, join = "NULL", ""
-        if {'mail_message.subject', 'mail_message.id', 'mail_mail.mail_message_id'} <= columns:
-            subject = "mail_message.subject"
-            join = "LEFT JOIN mail_message ON mail_message.id = mail_mail.mail_message_id"
+        subject, recipients, join = describe_email(columns)
         queries['emails'] = f"""
             SELECT coalesce(jsonb_agg(t), '[]') AS items FROM (
                 SELECT 'email' AS kind, mail_mail.state, {age('mail_mail.create_date')} AS age, {subject} AS title,

@@ -20,6 +20,7 @@ from PyQt6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence
 
 from ..db.odoo_connection_manager import OdooInstanceManager, get_backup_config, get_database_source, is_same_database
 from ..core.executor import create_executor
+from ..core.neutralize_preview import get_neutralize_preview
 from ..core.server_status import get_server_status, get_stuck_work
 from ..core.trends import get_trend
 from ..launcher import RESOURCES
@@ -40,7 +41,7 @@ from .widgets.environment import (
     ConnectionDelegate, ConnectionTabBar, EnvironmentBanner, database_text
 )
 from .widgets.log_viewer import LogViewer
-from .widgets.overview_page import TEST_ENVIRONMENTS, OverviewPage, list_live
+from .widgets.overview_page import TEST_ENVIRONMENTS, OverviewPage
 from .widgets.page_tabs import PageTabs
 from .widgets.progress_widget import ProgressWidget
 from .widgets.restore_page import RestorePage
@@ -48,6 +49,7 @@ from .widgets.toast import ToastStack
 from .dialogs.connection_dialog import ConnectionDialog
 from .dialogs.settings_dialog import SettingsDialog
 from .dialogs.about_dialog import AboutDialog
+from .dialogs.neutralize_dialog import NeutralizeDialog
 from .dialogs.stuck_work_dialog import StuckWorkDialog
 from .dialogs.sync_dialog import SyncDialog
 from .dialogs.upgrade_dialog import UpgradeDialog
@@ -802,7 +804,7 @@ class MainWindow(QMainWindow):
         return ""
 
     def _neutralize(self, instance, database):
-        """Neutralize the database of a test connection, after asking.
+        """Neutralize the database of a test connection, after showing what that changes.
 
         database is what the overview read from it.
         """
@@ -811,25 +813,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot Neutralize", problem)
             return
 
-        users = database.get('users')
-        lines = [
-            f"Connection: {instance['name']}", f"Database: {database_text(instance)}",
-            *([f"Users active in the last 24 hours: {users['lately']}"] if users else []),
-            "", "Will be switched off:",
-            *(f"  • {text}" for text, _ in list_live(database['live'])),
-            "", "This also:",
-            "  • deletes emails that are waiting or failed",
-            *(["  • cancels queue jobs that have not finished"] if database.get('queue') else []),
-            "  • removes API keys and saved passwords for outside services",
-            "  • adds [TEST] to the company names",
-            "  • makes the Enterprise license code invalid",
-            "", "It cannot be undone. Odoo should be restarted afterwards.", "", "Do you want to continue?",
-        ]
-        reply = QMessageBox.warning(
-            self, "Confirm Neutralize", "\n".join(lines),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        def load_changes():
+            bench = OdooBench(conn_manager=self.instance_manager)
+            try:
+                return get_neutralize_preview(bench, get_backup_config(instance))
+            finally:
+                bench.cleanup()
+
+        active_users = (database.get('users') or {}).get('lately')
+        if not NeutralizeDialog(instance, load_changes, active_users, self).exec():
             return
         # The dialog can stay open for long
         problem = self._find_neutralize_problem(instance)

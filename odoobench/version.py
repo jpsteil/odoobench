@@ -6,7 +6,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 PYPI_URL = "https://pypi.org/pypi/odoobench/json"
 

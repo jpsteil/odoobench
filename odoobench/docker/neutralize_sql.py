@@ -162,22 +162,8 @@ BEGIN
 END $$;
 """
 
-REMOVE_API_KEYS_SQL = """
--- Remove the API keys users created to sign in to Odoo
-DO $$
-BEGIN
-    IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'res_users_apikeys') THEN
-        DELETE FROM res_users_apikeys;
-    END IF;
-END $$;
-
--- Remove API keys, tokens and passwords for outside services
-DO $$
-DECLARE
-    col record;
-BEGIN
-    FOR col IN
-        SELECT c.table_schema, c.table_name, c.column_name, c.is_nullable
+# What counts as a key or password for an outside service. Also used to list them beforehand.
+KEY_COLUMNS_SQL = """        SELECT c.table_schema, c.table_name, c.column_name, c.is_nullable
         FROM information_schema.columns c
         JOIN information_schema.tables t
           ON t.table_schema = c.table_schema AND t.table_name = c.table_name
@@ -207,7 +193,32 @@ BEGIN
               ('res_users_settings', 'push_to_talk_key'),
               ('res_company', 'attendance_kiosk_key')
           )
-    LOOP
+"""
+
+KEY_FILES_SQL = """WHERE res_model IN ('res.company', 'payment.provider', 'payment.acquirer', 'delivery.carrier', 'ir.mail_server')
+  AND res_field ~* '(^|_)(key|secret|token)$'"""
+
+KEY_PARAMETERS_SQL = """WHERE (key ~* '(^|[._])(key|secret|token|password|passwd)$|api_?key$'
+       OR key IN ('web_map.token_map_box', 'cloud_storage_google_account_info',
+                  'ebay_prod_cert_id', 'ebay_sandbox_cert_id'))
+  AND key NOT IN ('database.secret', 'auth_signup.reset_password')"""
+
+REMOVE_API_KEYS_SQL = """
+-- Remove the API keys users created to sign in to Odoo
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'res_users_apikeys') THEN
+        DELETE FROM res_users_apikeys;
+    END IF;
+END $$;
+
+-- Remove API keys, tokens and passwords for outside services
+DO $$
+DECLARE
+    col record;
+BEGIN
+    FOR col IN
+""" + KEY_COLUMNS_SQL + """    LOOP
         EXECUTE format(
             'UPDATE %I.%I SET %I = %s WHERE %I IS NOT NULL',
             col.table_schema, col.table_name, col.column_name,
@@ -219,16 +230,12 @@ END $$;
 
 -- Remove keys stored as files on the same kind of records
 DELETE FROM ir_attachment
-WHERE res_model IN ('res.company', 'payment.provider', 'payment.acquirer', 'delivery.carrier', 'ir.mail_server')
-  AND res_field ~* '(^|_)(key|secret|token)$';
+""" + KEY_FILES_SQL + """;
 
 -- Remove API keys from the system parameters. database.secret is Odoo's own
 -- and must stay, or Odoo cannot sign its sessions and links.
 DELETE FROM ir_config_parameter
-WHERE (key ~* '(^|[._])(key|secret|token|password|passwd)$|api_?key$'
-       OR key IN ('web_map.token_map_box', 'cloud_storage_google_account_info',
-                  'ebay_prod_cert_id', 'ebay_sandbox_cert_id'))
-  AND key NOT IN ('database.secret', 'auth_signup.reset_password');
+""" + KEY_PARAMETERS_SQL + """;
 """
 
 
