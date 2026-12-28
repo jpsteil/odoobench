@@ -38,7 +38,8 @@ odoobench --create-launcher
 
 ### Upgrading
 
-OdooBench looks for a new version on PyPI when it starts, and shows the command to upgrade.
+OdooBench looks for a new version on PyPI when it starts, and offers to install it with **Upgrade Now**.
+It waits for running backups and restores, installs the new version and starts again.
 You can turn this off in the settings.
 
 ### From Source

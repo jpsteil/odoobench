@@ -6,7 +6,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 PYPI_URL = "https://pypi.org/pypi/odoobench/json"
 
@@ -54,11 +54,16 @@ def get_source_directory():
     return None if parent.name in ("site-packages", "dist-packages") else parent
 
 
+def is_pipx():
+    """Tell whether the running copy was installed with pipx."""
+    return "pipx" in Path(sys.prefix).parts
+
+
 def get_upgrade_command():
-    """Get the command that upgrades the running copy, or None if it runs from a source folder."""
+    """Get the text of the command that upgrades the running copy, or None if it runs from a source folder."""
     if get_source_directory():
         return None
-    if "pipx" in Path(sys.prefix).parts:
+    if is_pipx():
         return "pipx upgrade odoobench"
     python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
     return f"{python} -m pip install --upgrade odoobench"

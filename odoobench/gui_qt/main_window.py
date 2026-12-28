@@ -25,7 +25,7 @@ from ..core.trends import get_trend
 from ..launcher import RESOURCES
 from ..core.backup_restore import OdooBench, OperationCancelled
 from ..core.backup_status import BackupStatus, format_age, get_backup_overview
-from .. import version
+from .. import upgrade, version
 from ..version import __version__
 
 from . import icons, theme
@@ -50,6 +50,7 @@ from .dialogs.settings_dialog import SettingsDialog
 from .dialogs.about_dialog import AboutDialog
 from .dialogs.stuck_work_dialog import StuckWorkDialog
 from .dialogs.sync_dialog import SyncDialog
+from .dialogs.upgrade_dialog import UpgradeDialog
 
 
 class WorkerSignals(QObject):
@@ -1443,6 +1444,31 @@ class MainWindow(QMainWindow):
 
         version.check_for_updates(report)
 
+    def _upgrade(self, latest: str):
+        """Install a new version and start OdooBench again."""
+        def get_running():
+            return next((labels[0] for labels in self.running_operations.values() if labels), "")
+
+        dialog = UpgradeDialog(latest, get_running, self)
+        if not dialog.exec():
+            return
+        # The new window reads these when it starts, which can be before this one is closed
+        self._save_state()
+        self._save_settings()
+        self.settings.sync()
+        if not dialog.upgrades_after_exit:
+            try:
+                upgrade.start_again()
+            except OSError as e:
+                QMessageBox.warning(
+                    self, "Upgrade Complete",
+                    f"Version {latest} is installed, but OdooBench could not start again: {e}\n\n"
+                    "Close OdooBench and start it yourself.",
+                )
+                return
+        self.close()
+        QApplication.quit()
+
     def _on_update_checked(self, has_update: bool, latest: str, asked: bool):
         """Show the result of the check for a new version."""
         self.update_action.setEnabled(True)
@@ -1450,7 +1476,12 @@ class MainWindow(QMainWindow):
             message = f"You have version {__version__}."
             command = version.get_upgrade_command()
             mark = ('backup', 'accent_text')
-            if command:
+            if upgrade.get_upgrade_arguments():
+                self.toasts.show(
+                    f"OdooBench {latest} is available", f"{message} OdooBench starts again after the upgrade.",
+                    "Upgrade Now", lambda: self._upgrade(latest), 'backup', mark,
+                )
+            elif command:
                 self.toasts.show(
                     f"OdooBench {latest} is available", f"{message} To upgrade, close OdooBench and run:\n{command}",
                     "Copy Command", lambda: QApplication.clipboard().setText(command), 'copy', mark,
