@@ -6,7 +6,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 PYPI_URL = "https://pypi.org/pypi/odoobench/json"
 
@@ -48,6 +48,10 @@ def check_for_updates(callback):
     threading.Thread(target=do_check, daemon=True).start()
 
 
+# pip keeps the list of versions for a while, so it would not find a version that has just been released
+NO_CACHE = "--no-cache-dir"
+
+
 def get_source_directory():
     """Get the folder that contains the package, or None if it was installed with pip or pipx."""
     parent = Path(__file__).resolve().parent.parent
@@ -64,6 +68,6 @@ def get_upgrade_command():
     if get_source_directory():
         return None
     if is_pipx():
-        return "pipx upgrade odoobench"
+        return f"pipx upgrade --pip-args={NO_CACHE} odoobench"
     python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
-    return f"{python} -m pip install --upgrade odoobench"
+    return f"{python} -m pip install --upgrade {NO_CACHE} odoobench"

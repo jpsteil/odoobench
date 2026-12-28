@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from .launcher import get_command
-from .version import get_source_directory, get_upgrade_command, is_newer_version, is_pipx
+from .version import NO_CACHE, get_source_directory, get_upgrade_command, is_newer_version, is_pipx
 
 # Windows does not let a running program be replaced, so this runs after OdooBench has closed.
 # It is passed to Python as text, because the files of OdooBench are replaced meanwhile.
@@ -46,8 +46,8 @@ def get_upgrade_arguments() -> Optional[List[str]]:
         # Programs started from a menu often do not have this folder in their path
         path = os.pathsep.join([os.environ.get("PATH", os.defpath), str(Path.home() / ".local" / "bin")])
         pipx = shutil.which("pipx", path=path)
-        return [pipx, "upgrade", "odoobench"] if pipx else None
-    return [_get_python(), "-m", "pip", "install", "--upgrade", "odoobench"]
+        return [pipx, "upgrade", f"--pip-args={NO_CACHE}", "odoobench"] if pipx else None
+    return [_get_python(), "-m", "pip", "install", "--upgrade", NO_CACHE, "odoobench"]
 
 
 def _get_python(with_console: bool = True) -> str:
