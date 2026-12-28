@@ -4,8 +4,8 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QLabel, QPushButton, QFrame
 )
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont
 
+from .. import icons
 from ...version import __version__
 
 
@@ -15,7 +15,7 @@ class AboutDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("About OdooBench")
-        self.setFixedSize(400, 250)
+        self.setMinimumWidth(400)
         self.setModal(True)
         self._setup_ui()
 
@@ -25,7 +25,7 @@ class AboutDialog(QDialog):
 
         # Title
         title = QLabel("OdooBench")
-        title.setFont(QFont("", 24, QFont.Weight.Bold))
+        title.setProperty('kind', 'title')
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
 
@@ -50,6 +50,7 @@ class AboutDialog(QDialog):
 
         # Close button
         close_btn = QPushButton("Close")
+        icons.set_icon(close_btn, 'close')
         close_btn.clicked.connect(self.accept)
         close_btn.setDefault(True)
         layout.addWidget(close_btn)

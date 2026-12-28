@@ -5,7 +5,9 @@ from PyQt6.QtWidgets import (
     QComboBox, QPushButton, QCheckBox, QLabel, QFrame
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QTextCharFormat, QColor, QTextCursor, QFont
+from PyQt6.QtGui import QTextCharFormat, QColor, QTextCursor
+
+from .. import icons, theme
 
 
 class LogViewer(QWidget):
@@ -13,12 +15,15 @@ class LogViewer(QWidget):
 
     log_loaded = pyqtSignal(int)  # Emits line count when logs loaded
 
-    # Log level colors
+    # Following a log trims it to this many lines, so memory use stays bounded
+    MAX_FOLLOW_LINES = 50000
+
+    # Theme colors of the log levels
     LEVEL_COLORS = {
-        'ERROR': '#ff6b6b',
-        'WARNING': '#ffa500',
-        'INFO': '#69db7c',
-        'DEBUG': '#6bc5d2',
+        'ERROR': 'error',
+        'WARNING': 'warning',
+        'INFO': 'success',
+        'DEBUG': 'debug',
     }
 
     def __init__(self, parent=None):
@@ -60,6 +65,7 @@ class LogViewer(QWidget):
 
         # Clear filter button
         self.clear_btn = QPushButton("Clear")
+        icons.set_icon(self.clear_btn, 'close')
         self.clear_btn.clicked.connect(self._clear_filter)
         filter_layout.addWidget(self.clear_btn)
 
@@ -77,13 +83,21 @@ class LogViewer(QWidget):
         self.find_entry.returnPressed.connect(self._find_next)
         find_layout.addWidget(self.find_entry)
 
-        self.find_prev_btn = QPushButton("↑")
-        self.find_prev_btn.setFixedWidth(30)
+        self.find_prev_btn = QPushButton()
+        self.find_prev_btn.setFixedWidth(34)
+        self.find_prev_btn.setProperty('kind', 'icon')
+        icons.set_icon(self.find_prev_btn, 'up')
+        self.find_prev_btn.setToolTip("Find previous")
+        self.find_prev_btn.setAccessibleName("Find previous")
         self.find_prev_btn.clicked.connect(self._find_prev)
         find_layout.addWidget(self.find_prev_btn)
 
-        self.find_next_btn = QPushButton("↓")
-        self.find_next_btn.setFixedWidth(30)
+        self.find_next_btn = QPushButton()
+        self.find_next_btn.setFixedWidth(34)
+        self.find_next_btn.setProperty('kind', 'icon')
+        icons.set_icon(self.find_next_btn, 'down')
+        self.find_next_btn.setToolTip("Find next")
+        self.find_next_btn.setAccessibleName("Find next")
         self.find_next_btn.clicked.connect(self._find_next)
         find_layout.addWidget(self.find_next_btn)
 
@@ -96,7 +110,7 @@ class LogViewer(QWidget):
         # Log text area
         self.text_edit = QTextEdit()
         self.text_edit.setReadOnly(True)
-        self.text_edit.setFont(QFont("monospace", 10))
+        self.text_edit.setProperty('kind', 'log')
         self.text_edit.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
         layout.addWidget(self.text_edit)
 
@@ -106,13 +120,33 @@ class LogViewer(QWidget):
         self._apply_filter()
         self.log_loaded.emit(len(lines))
 
-    def append_line(self, line: str):
-        """Append a single line (for live following)."""
-        self._all_lines.append(line)
-        # Check if it passes the current filter
-        if self._line_passes_filter(line):
-            self._filtered_lines.append(line)
-            self._append_formatted_line(line)
+    def append_lines(self, lines: list):
+        """Append lines (for live following).
+
+        Only scrolls if already at the bottom, so earlier lines can be read or
+        selected while new ones arrive.
+        """
+        scrollbar = self.text_edit.verticalScrollBar()
+        at_bottom = scrollbar.value() >= scrollbar.maximum()
+
+        self._all_lines.extend(lines)
+        if len(self._all_lines) > self.MAX_FOLLOW_LINES:
+            # Trim well below the limit, so this does not happen on every append
+            self._all_lines = self._all_lines[-self.MAX_FOLLOW_LINES * 4 // 5:]
+            self._apply_filter()
+            return
+
+        cursor = QTextCursor(self.text_edit.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.beginEditBlock()
+        for line in lines:
+            if self._line_passes_filter(line):
+                self._filtered_lines.append(line)
+                cursor.insertText(line + '\n', self._line_format(line))
+        cursor.endEditBlock()
+
+        if at_bottom:
+            scrollbar.setValue(scrollbar.maximum())
 
     def clear(self):
         """Clear all log content."""
@@ -175,17 +209,25 @@ class LogViewer(QWidget):
             cursor = self.text_edit.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
 
-        fmt = QTextCharFormat()
+        cursor.insertText(line + '\n', self._line_format(line))
+        self.text_edit.setTextCursor(cursor)
 
-        # Determine color based on log level
+    def _line_format(self, line: str) -> QTextCharFormat:
+        """Get the text format for a line, based on its log level."""
+        fmt = QTextCharFormat()
         line_upper = line.upper()
         for level, color in self.LEVEL_COLORS.items():
             if level in line_upper:
-                fmt.setForeground(QColor(color))
+                fmt.setForeground(QColor(theme.color(color)))
                 break
+        return fmt
 
-        cursor.insertText(line + '\n', fmt)
-        self.text_edit.setTextCursor(cursor)
+    def refresh_colors(self):
+        """Show the lines in the colors of the current theme."""
+        scrollbar = self.text_edit.verticalScrollBar()
+        position = scrollbar.value()
+        self._redisplay()
+        scrollbar.setValue(position)
 
     def _find_next(self):
         """Find next occurrence."""
@@ -224,15 +266,3 @@ class LogViewer(QWidget):
             cursor.setPosition(idx + len(search_text), QTextCursor.MoveMode.KeepAnchor)
             self.text_edit.setTextCursor(cursor)
             self.text_edit.ensureCursorVisible()
-
-    def set_dark_mode(self, enabled: bool):
-        """Apply dark or light mode styling."""
-        if enabled:
-            self.text_edit.setStyleSheet("""
-                QTextEdit {
-                    background-color: #313335;
-                    color: #a9b7c6;
-                }
-            """)
-        else:
-            self.text_edit.setStyleSheet("")

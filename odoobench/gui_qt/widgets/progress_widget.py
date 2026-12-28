@@ -5,22 +5,25 @@ from PyQt6.QtWidgets import (
     QPushButton, QLabel, QFrame
 )
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QFont, QTextCharFormat, QColor, QTextCursor
+from PyQt6.QtGui import QTextCharFormat, QColor, QTextCursor
+
+from .. import icons, theme
 
 
 class ProgressWidget(QWidget):
     """Widget showing progress bar and log output for operations."""
 
     cancelled = pyqtSignal()
+    running_changed = pyqtSignal(bool)
     # Thread-safe signals for updating from background threads
     _progress_signal = pyqtSignal(int, str)
     _log_signal = pyqtSignal(str, str)
 
-    # Log level colors
+    # Theme colors of the log levels
     LEVEL_COLORS = {
-        'error': '#ff6b6b',
-        'warning': '#ffa500',
-        'success': '#69db7c',
+        'error': 'error',
+        'warning': 'warning',
+        'success': 'success',
         'info': None,  # Default color
     }
 
@@ -52,6 +55,8 @@ class ProgressWidget(QWidget):
 
         if self._show_cancel:
             self.cancel_btn = QPushButton("Cancel")
+            icons.set_icon(self.cancel_btn, 'close')
+            self.cancel_btn.setEnabled(False)  # Until an operation starts
             self.cancel_btn.clicked.connect(self._on_cancel)
             status_layout.addWidget(self.cancel_btn)
 
@@ -60,13 +65,13 @@ class ProgressWidget(QWidget):
         # Log output
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
-        self.log_text.setFont(QFont("monospace", 9))
+        self.log_text.setProperty('kind', 'log')
         self.log_text.setMinimumHeight(150)
         layout.addWidget(self.log_text)
 
     def set_progress(self, value: int, message: str = None):
         """Update progress bar and optional message (thread-safe)."""
-        self._progress_signal.emit(value, message or "")
+        self._progress_signal.emit(int(value), message or "")
 
     def _do_set_progress(self, value: int, message: str):
         """Actually update progress bar (must be called from main thread)."""
@@ -86,7 +91,7 @@ class ProgressWidget(QWidget):
         fmt = QTextCharFormat()
         color = self.LEVEL_COLORS.get(level.lower())
         if color:
-            fmt.setForeground(QColor(color))
+            fmt.setForeground(QColor(theme.color(color)))
 
         cursor.insertText(message + '\n', fmt)
         self.log_text.setTextCursor(cursor)
@@ -97,6 +102,20 @@ class ProgressWidget(QWidget):
         self.progress_bar.setValue(0)
         self.status_label.setText("")
         self.log_text.clear()
+
+    def start(self):
+        """Get ready for a new operation."""
+        self.clear()
+        if self._show_cancel:
+            self.cancel_btn.setEnabled(True)
+        self.running_changed.emit(True)
+
+    def finish(self, message: str):
+        """Mark operation as ended, whether or not it succeeded."""
+        self.status_label.setText(message)
+        if self._show_cancel:
+            self.cancel_btn.setEnabled(False)
+        self.running_changed.emit(False)
 
     def set_complete(self, success: bool = True):
         """Mark operation as complete."""
@@ -109,15 +128,3 @@ class ProgressWidget(QWidget):
         self.cancel_btn.setEnabled(False)
         self.status_label.setText("Cancelling...")
         self.cancelled.emit()
-
-    def set_dark_mode(self, enabled: bool):
-        """Apply dark or light mode styling."""
-        if enabled:
-            self.log_text.setStyleSheet("""
-                QTextEdit {
-                    background-color: #313335;
-                    color: #a9b7c6;
-                }
-            """)
-        else:
-            self.log_text.setStyleSheet("")

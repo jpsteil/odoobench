@@ -48,9 +48,10 @@ setup(
     install_requires=[
         "cryptography>=41.0.0",
         "paramiko>=3.0.0",
+        "PyQt6>=6.5.0",
+        "odoorpc>=0.9.0",
     ],
     extras_require={
-        "gui": ["tkinter"],  # Note: tkinter usually comes with Python
         "dev": [
             "pytest>=7.0.0",
             "pytest-cov>=4.0.0",

@@ -1,46 +1,59 @@
 """Main window for OdooBench Qt GUI."""
 
 import os
-import json
+import queue
 import threading
+import time
+from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
-    QTreeWidget, QTreeWidgetItem, QTabWidget, QFrame, QLabel,
-    QPushButton, QStatusBar, QMenu, QMenuBar, QMessageBox,
-    QFileDialog, QApplication, QLineEdit, QComboBox, QCheckBox,
-    QTextEdit, QProgressBar, QGroupBox, QFormLayout, QSpinBox,
-    QListWidget, QListWidgetItem, QHeaderView, QTableWidget,
-    QTableWidgetItem, QAbstractItemView
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QTreeWidget,
+    QTreeWidgetItem, QTabWidget, QTabBar, QFrame, QLabel, QPushButton, QStatusBar, QMenu,
+    QMessageBox, QFileDialog, QApplication, QLineEdit, QComboBox, QCheckBox, QTextEdit,
+    QGroupBox, QHeaderView, QTableWidget, QTableWidgetItem, QAbstractItemView,
+    QScrollArea
 )
 from PyQt6.QtCore import Qt, QSettings, QTimer, pyqtSignal, QObject
-from PyQt6.QtGui import QAction, QKeySequence, QFont, QCloseEvent, QColor
+from PyQt6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence
 
-from ..db.odoo_connection_manager import OdooInstanceManager
+from ..db.odoo_connection_manager import OdooInstanceManager, get_backup_config
 from ..core.executor import create_executor
-from ..core.backup_restore import OdooBench
+from ..launcher import RESOURCES
+from ..core.backup_restore import OdooBench, OperationCancelled
+from ..core.backup_status import format_age, get_backup_overview
+from .. import version
 from ..version import __version__
 
+from . import icons, theme
+from .widgets.backup_files import BackupFilesTab
+from .widgets.backup_page import BackupPage
+from .widgets.backup_restore_page import BackupRestorePage
+from .widgets.dashboard import Dashboard
+from .widgets.database_page import DatabasePage
+from .widgets.docker_export_page import DockerExportPage
+from .widgets.environment import (
+    ConnectionDelegate, ConnectionTabBar, EnvironmentBanner, database_text
+)
 from .widgets.log_viewer import LogViewer
 from .widgets.progress_widget import ProgressWidget
+from .widgets.restore_page import RestorePage
+from .widgets.toast import ToastStack
 from .dialogs.connection_dialog import ConnectionDialog
 from .dialogs.settings_dialog import SettingsDialog
-from .dialogs.docker_export_dialog import DockerExportProfileDialog
 from .dialogs.about_dialog import AboutDialog
 from .dialogs.sync_dialog import SyncDialog
 
 
 class WorkerSignals(QObject):
     """Signals for background worker threads."""
-    progress = pyqtSignal(int, str)
-    log = pyqtSignal(str, str)
-    finished = pyqtSignal(object)
-    error = pyqtSignal(str)
+    finished = pyqtSignal(str, str)  # status, message
 
 
 class MainWindow(QMainWindow):
     """Main application window with connection tree and tabbed interface."""
+
+    update_checked = pyqtSignal(bool, str, bool)  # Has update, newest version or "", asked by the user
 
     def __init__(self):
         super().__init__()
@@ -53,6 +66,11 @@ class MainWindow(QMainWindow):
         # Track open connections: {instance_id: {'executor': ..., 'tab': ..., 'feature_tabs': ...}}
         self.open_connections: Dict[int, Dict[str, Any]] = {}
 
+        # Names of the operations that are running: {instance_id: [label, ...]}
+        self.running_operations: Dict[int, List[str]] = {}
+        self.toasts = ToastStack(self)
+        self.update_checked.connect(self._on_update_checked)
+
         # Settings
         self.settings = QSettings('OdooBench', 'OdooBench')
         self._load_settings()
@@ -62,22 +80,27 @@ class MainWindow(QMainWindow):
         self._setup_central_widget()
         self._setup_statusbar()
 
-        # Apply theme and font
         self._apply_theme()
-        self._apply_font_size()
 
         # Restore window state
         self._restore_state()
 
         # Load connections
         self._refresh_connection_tree()
+        self.conn_tree.setFocus()
 
         # Restore open connections
         QTimer.singleShot(200, self._restore_open_connections)
 
     def _load_settings(self):
         """Load application settings."""
-        self.dark_mode = self.settings.value('dark_mode', False, type=bool)
+        # Older versions only had a dark mode switch, which left everything to the desktop when off
+        self.theme = self.settings.value('theme')
+        if self.theme not in theme.THEMES:
+            self.theme = 'dark' if self.settings.value('dark_mode', False, type=bool) else 'system'
+        self.backup_warning_days = self.settings.value('backup_warning_days', 7, type=int)
+        self.check_updates = self.settings.value('check_updates', True, type=bool)
+        self.collapsed_groups = set(self.settings.value('collapsedGroups', []) or [])
         self.font_size = self.settings.value('font_size', 10, type=int)
         self.backup_directory = self.settings.value(
             'backup_directory',
@@ -86,9 +109,11 @@ class MainWindow(QMainWindow):
 
     def _save_settings(self):
         """Save application settings."""
-        self.settings.setValue('dark_mode', self.dark_mode)
+        self.settings.setValue('theme', self.theme)
         self.settings.setValue('font_size', self.font_size)
         self.settings.setValue('backup_directory', self.backup_directory)
+        self.settings.setValue('backup_warning_days', self.backup_warning_days)
+        self.settings.setValue('check_updates', self.check_updates)
 
     # =========================================================================
     # Menu Setup
@@ -102,6 +127,7 @@ class MainWindow(QMainWindow):
         file_menu = menubar.addMenu("&File")
 
         new_conn_action = QAction("&New Connection...", self)
+        new_conn_action.setIcon(icons.icon('add'))
         new_conn_action.setShortcut(QKeySequence("Ctrl+N"))
         new_conn_action.triggered.connect(self._new_connection)
         file_menu.addAction(new_conn_action)
@@ -109,16 +135,19 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
 
         export_action = QAction("&Export Connections...", self)
-        export_action.triggered.connect(self._export_connections)
+        export_action.setIcon(icons.icon('export'))
+        export_action.triggered.connect(self.export_connections)
         file_menu.addAction(export_action)
 
         import_action = QAction("&Import Connections...", self)
-        import_action.triggered.connect(self._import_connections)
+        import_action.setIcon(icons.icon('backup'))
+        import_action.triggered.connect(self.import_connections)
         file_menu.addAction(import_action)
 
         file_menu.addSeparator()
 
         settings_action = QAction("&Settings...", self)
+        settings_action.setIcon(icons.icon('settings'))
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
         settings_action.triggered.connect(self._show_settings)
         file_menu.addAction(settings_action)
@@ -126,6 +155,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
 
         exit_action = QAction("E&xit", self)
+        exit_action.setIcon(icons.icon('exit'))
         exit_action.setShortcut(QKeySequence("Ctrl+Q"))
         exit_action.triggered.connect(self.close)
         file_menu.addAction(exit_action)
@@ -134,6 +164,7 @@ class MainWindow(QMainWindow):
         tools_menu = menubar.addMenu("&Tools")
 
         sync_action = QAction("&Order Sync...", self)
+        sync_action.setIcon(icons.icon('sync'))
         sync_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
         sync_action.triggered.connect(self._show_sync_dialog)
         tools_menu.addAction(sync_action)
@@ -141,7 +172,13 @@ class MainWindow(QMainWindow):
         # Help menu
         help_menu = menubar.addMenu("&Help")
 
+        self.update_action = QAction("Check for &Updates", self)
+        self.update_action.setIcon(icons.icon('refresh'))
+        self.update_action.triggered.connect(lambda: self.check_for_updates(asked=True))
+        help_menu.addAction(self.update_action)
+
         about_action = QAction("&About", self)
+        about_action.setIcon(icons.icon('info'))
         about_action.triggered.connect(self._show_about)
         help_menu.addAction(about_action)
 
@@ -161,7 +198,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
 
         layout = QHBoxLayout(central_widget)
-        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         # Splitter for left pane and main content
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -174,31 +211,66 @@ class MainWindow(QMainWindow):
         self._setup_right_pane()
 
         # Set splitter sizes
-        self.splitter.setSizes([250, 750])
+        self.splitter.setSizes([280, 820])
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setCollapsible(1, False)
 
     def _setup_left_pane(self):
         """Setup the left pane with connection tree."""
         left_frame = QFrame()
+        left_frame.setObjectName("sidebar")
         left_layout = QVBoxLayout(left_frame)
-        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setContentsMargins(0, 10, 0, 6)
+        left_layout.setSpacing(8)
 
         # Header
         header_layout = QHBoxLayout()
+        header_layout.setContentsMargins(12, 0, 10, 0)
         header_label = QLabel("Connections")
-        header_label.setStyleSheet("font-weight: bold; font-size: 12pt;")
+        header_label.setProperty('kind', 'heading')
         header_layout.addWidget(header_label)
         header_layout.addStretch()
 
-        add_btn = QPushButton("+")
-        add_btn.setFixedWidth(30)
+        add_btn = QPushButton()
+        add_btn.setFixedWidth(32)
+        add_btn.setProperty('kind', 'icon')
+        icons.set_icon(add_btn, 'add')
+        add_btn.setAccessibleName("New Connection")
+        add_btn.setToolTip("New Connection (Ctrl+N)")
         add_btn.clicked.connect(self._new_connection)
         header_layout.addWidget(add_btn)
 
         left_layout.addLayout(header_layout)
 
+        # Search box
+        search_layout = QHBoxLayout()
+        search_layout.setContentsMargins(10, 0, 10, 0)
+        self.conn_search = QLineEdit()
+        self.conn_search.setPlaceholderText("Search connections...")
+        self.conn_search.setClearButtonEnabled(True)
+        self.conn_search.textChanged.connect(lambda _: self._filter_connection_tree())
+        search_layout.addWidget(self.conn_search)
+        left_layout.addLayout(search_layout)
+
+        self.conn_no_match_label = QLabel("No connections match")
+        self.conn_no_match_label.setProperty('kind', 'muted')
+        self.conn_no_match_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.conn_no_match_label.hide()
+        left_layout.addWidget(self.conn_no_match_label)
+
         # Connection tree
         self.conn_tree = QTreeWidget()
         self.conn_tree.setHeaderHidden(True)
+        self.conn_tree.setRootIsDecorated(False)
+        self.conn_tree.setIndentation(0)
+        self.conn_tree.setMouseTracking(True)
+        self.conn_tree.setExpandsOnDoubleClick(False)  # A single click already does
+        self.conn_tree.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.conn_tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.conn_tree.setItemDelegate(ConnectionDelegate(self.conn_tree))
+        self.conn_tree.itemClicked.connect(self._on_connection_click)
+        self.conn_tree.itemCollapsed.connect(lambda item: self._remember_group(item, True))
+        self.conn_tree.itemExpanded.connect(lambda item: self._remember_group(item, False))
         self.conn_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.conn_tree.customContextMenuRequested.connect(self._show_connection_context_menu)
         self.conn_tree.itemDoubleClicked.connect(self._on_connection_double_click)
@@ -209,44 +281,106 @@ class MainWindow(QMainWindow):
     def _setup_right_pane(self):
         """Setup the right pane with tab widget."""
         self.tab_widget = QTabWidget()
+        self.tab_widget.setTabBar(ConnectionTabBar())
         self.tab_widget.setTabsClosable(True)
         self.tab_widget.tabCloseRequested.connect(self._on_tab_close)
         self.tab_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tab_widget.customContextMenuRequested.connect(self._show_tab_context_menu)
 
-        # Welcome tab
-        self._create_welcome_tab()
+        # Fixed tabs, which cannot be closed
+        self._create_dashboard_tab()
+        self._create_backup_files_tab()
+        self.fixed_tab_count = self.tab_widget.count()
+        for index in range(self.fixed_tab_count):
+            for side in (QTabBar.ButtonPosition.LeftSide, QTabBar.ButtonPosition.RightSide):
+                self.tab_widget.tabBar().setTabButton(index, side, None)
+        self.tab_widget.currentChanged.connect(self._on_tab_changed)
 
         self.splitter.addWidget(self.tab_widget)
 
-    def _create_welcome_tab(self):
-        """Create the welcome tab."""
-        welcome = QWidget()
-        layout = QVBoxLayout(welcome)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    # =========================================================================
+    # Dashboard Tab
+    # =========================================================================
 
-        title = QLabel("OdooBench")
-        title.setStyleSheet("font-size: 24pt; font-weight: bold;")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(title)
+    def _create_dashboard_tab(self):
+        """Create the tab with a card for each connection."""
+        self.dashboard = Dashboard(self._load_dashboard)
+        self.dashboard.open_requested.connect(self._open_from_dashboard)
+        self.dashboard.new_connection_requested.connect(self._new_connection)
+        self.tab_widget.addTab(self.dashboard, icons.icon('dashboard'), "Dashboard")
 
-        subtitle = QLabel("Odoo Instance Manager")
-        subtitle.setStyleSheet("font-size: 12pt;")
-        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(subtitle)
-
-        instructions = QLabel(
-            "\nDouble-click a connection to open it,\n"
-            "or create a new connection to get started."
+    def _load_dashboard(self) -> tuple:
+        """Get what the dashboard shows."""
+        instances = self.instance_manager.list_instances()
+        overview = get_backup_overview(
+            instances, self.instance_manager.get_backup_history(), self.backup_directory
         )
-        instructions.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(instructions)
+        return instances, overview, self.running_operations, self.backup_warning_days
 
-        new_btn = QPushButton("New Connection")
-        new_btn.clicked.connect(self._new_connection)
-        layout.addWidget(new_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+    def _open_from_dashboard(self, instance_id: int, page: str):
+        """Open a connection, and one of its pages if given."""
+        self._connect_instance({'id': instance_id})
+        if page and instance_id in self.open_connections:
+            self.open_connections[instance_id]['tab'].show_page(page)
 
-        self.tab_widget.addTab(welcome, "Welcome")
+    # =========================================================================
+    # Backup Files Tab
+    # =========================================================================
+
+    def _create_backup_files_tab(self):
+        """Create the tab that lists all files in the backup directory."""
+        self.backup_files_tab = BackupFilesTab(self._load_backup_files)
+        self.backup_files_tab.files_changed.connect(self._refresh_backup_lists)
+        self.backup_files_tab.restore_requested.connect(self._restore_from_files)
+        self.tab_widget.addTab(self.backup_files_tab, icons.icon('archive'), "Backup Files")
+        self.backup_files_tab.refresh()
+
+    def _load_backup_files(self) -> tuple:
+        """Get what the Backup Files tab shows."""
+        return (
+            self.backup_directory, self.instance_manager.list_instances(),
+            self.instance_manager.get_backup_history(),
+        )
+
+    def _restore_from_files(self, path: str, instance_id: int):
+        """Open the Restore page of a connection with a backup filled in. Starts nothing."""
+        self._connect_instance({'id': instance_id})
+        if instance_id not in self.open_connections:
+            return
+        tab = self.open_connections[instance_id]['tab']
+        # An open tab keeps the settings it was opened with, including which database it replaces
+        if tab.instance != self.instance_manager.get_instance(instance_id):
+            QMessageBox.information(
+                self, "Restore",
+                "This connection was changed after its tab was opened. Close its tab and try again.",
+            )
+            return
+        tab.select_restore_file(path)
+        tab.show_page("Restore")
+
+    def _notify(self, title: str, message: str, show_files: bool):
+        """Show a message that goes away by itself, for good news that needs no answer."""
+        if show_files:
+            self.toasts.show(
+                title, message, "Show Backup Files",
+                lambda: self.tab_widget.setCurrentWidget(self.backup_files_tab),
+            )
+        else:
+            self.toasts.show(title, message)
+        QApplication.alert(self)  # Marks the window in the taskbar if another one is in use
+
+    def _on_tab_changed(self, index):
+        """Show the current files when switching to the Backup Files tab."""
+        if self.tab_widget.widget(index) is self.backup_files_tab:
+            self.backup_files_tab.refresh()
+
+    def _refresh_backup_lists(self):
+        """Reload everything that shows backup files."""
+        self.backup_files_tab.refresh()
+        self.dashboard.schedule_refresh()
+        for conn_info in self.open_connections.values():
+            conn_info['tab'].refresh_restore_list()
+            conn_info['tab'].refresh_pages()
 
     # =========================================================================
     # Connection Tree
@@ -254,25 +388,91 @@ class MainWindow(QMainWindow):
 
     def _refresh_connection_tree(self):
         """Refresh the connection tree."""
+        selected = self._selected_instance_id()
+        scroll_position = self.conn_tree.verticalScrollBar().value()
         self.conn_tree.clear()
 
         groups = self.instance_manager.list_instances_by_group()
 
         for group_name, instances in sorted(groups.items()):
-            group_item = QTreeWidgetItem([f"  {group_name}"])
+            group_item = QTreeWidgetItem([group_name])
             group_item.setData(0, Qt.ItemDataRole.UserRole, {'type': 'group', 'name': group_name})
-            group_item.setExpanded(True)
             self.conn_tree.addTopLevelItem(group_item)
 
             for instance in instances:
-                # Check if connected
-                is_connected = instance['id'] in self.open_connections
-                prefix = "● " if is_connected else "○ "
-                name = prefix + instance['name']
-
-                instance_item = QTreeWidgetItem([name])
-                instance_item.setData(0, Qt.ItemDataRole.UserRole, {'type': 'instance', 'instance': instance})
+                instance_item = QTreeWidgetItem([instance['name']])
+                instance_item.setData(0, Qt.ItemDataRole.UserRole, {
+                    'type': 'instance',
+                    'instance': instance,
+                    'is_open': instance['id'] in self.open_connections,
+                })
+                instance_item.setToolTip(0, self._connection_tooltip(instance))
                 group_item.addChild(instance_item)
+                if instance['id'] == selected:
+                    self.conn_tree.setCurrentItem(instance_item)
+
+        self.dashboard.schedule_refresh()
+        for conn_info in self.open_connections.values():
+            conn_info['tab'].refresh_pages()
+        self._filter_connection_tree()
+        self.conn_tree.verticalScrollBar().setValue(scroll_position)
+
+    def _selected_instance_id(self) -> Optional[int]:
+        """Get the id of the connection selected in the tree, if any."""
+        item = self.conn_tree.currentItem()
+        data = item.data(0, Qt.ItemDataRole.UserRole) if item else {}
+        return data['instance']['id'] if data.get('type') == 'instance' else None
+
+    @staticmethod
+    def _connection_tooltip(instance) -> str:
+        """Describe a connection for its tooltip."""
+        server = "This computer" if instance['is_local'] else instance.get('host') or "None"
+        return (
+            f"{instance['name']} ({theme.ENVIRONMENTS[theme.environment(instance)]})\n"
+            f"Database: {database_text(instance)}\n"
+            f"Server: {server}\n"
+            f"Restore: {'allowed' if instance['allow_restore'] else 'off'}\n\n"
+            "Double-click to open"
+        )
+
+    def _filter_connection_tree(self):
+        """Show the connections that match the search box, and expand their groups."""
+        words = self.conn_search.text().lower().split()
+        found = False
+        for row in range(self.conn_tree.topLevelItemCount()):
+            group_item = self.conn_tree.topLevelItem(row)
+            group_name = group_item.data(0, Qt.ItemDataRole.UserRole)['name']
+            group_visible = False
+            for child in range(group_item.childCount()):
+                item = group_item.child(child)
+                instance = item.data(0, Qt.ItemDataRole.UserRole)['instance']
+                text = ' '.join((
+                    group_name, instance['name'], database_text(instance), instance.get('host') or ''
+                )).lower()
+                visible = all(word in text for word in words)
+                item.setHidden(not visible)
+                group_visible = group_visible or visible
+            group_item.setHidden(not group_visible)
+            group_item.setExpanded(bool(words) or group_name not in self.collapsed_groups)
+            found = found or group_visible
+        self.conn_no_match_label.setVisible(bool(words) and not found)
+
+    def _on_connection_click(self, item, column):
+        """Open or close a group when it is clicked."""
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if data.get('type') != 'group' or self.conn_search.text().strip():
+            return
+        item.setExpanded(not item.isExpanded())
+
+    def _remember_group(self, item, collapsed: bool):
+        """Remember which groups are closed, except while searching opens them all."""
+        if self.conn_search.text().strip():
+            return
+        name = item.data(0, Qt.ItemDataRole.UserRole)['name']
+        if collapsed:
+            self.collapsed_groups.add(name)
+        else:
+            self.collapsed_groups.discard(name)
 
     def _show_connection_context_menu(self, pos):
         """Show context menu for connection tree."""
@@ -286,15 +486,15 @@ class MainWindow(QMainWindow):
 
         menu = QMenu(self)
 
-        connect_action = menu.addAction("Connect")
+        connect_action = menu.addAction(icons.icon('open'), "Connect")
         connect_action.triggered.connect(lambda: self._connect_instance(data['instance']))
 
-        edit_action = menu.addAction("Edit...")
+        edit_action = menu.addAction(icons.icon('edit'), "Edit...")
         edit_action.triggered.connect(lambda: self._edit_instance(data['instance']))
 
         menu.addSeparator()
 
-        delete_action = menu.addAction("Delete")
+        delete_action = menu.addAction(icons.icon('delete'), "Delete")
         delete_action.triggered.connect(lambda: self._delete_instance(data['instance']))
 
         menu.exec(self.conn_tree.mapToGlobal(pos))
@@ -313,25 +513,25 @@ class MainWindow(QMainWindow):
         """Show context menu for tabs."""
         tab_bar = self.tab_widget.tabBar()
         tab_index = tab_bar.tabAt(pos)
-        if tab_index < 0 or tab_index == 0:  # Skip welcome tab
+        if tab_index < self.fixed_tab_count:  # Skip clicks outside tabs and fixed tabs
             return
 
         menu = QMenu(self)
 
-        close_action = menu.addAction("Close Tab")
+        close_action = menu.addAction(icons.icon('close'), "Close Tab")
         close_action.triggered.connect(lambda: self._close_tab(tab_index))
 
-        close_others_action = menu.addAction("Close Other Tabs")
+        close_others_action = menu.addAction(icons.icon('close'), "Close Other Tabs")
         close_others_action.triggered.connect(lambda: self._close_other_tabs(tab_index))
 
-        close_all_action = menu.addAction("Close All Tabs")
+        close_all_action = menu.addAction(icons.icon('close'), "Close All Tabs")
         close_all_action.triggered.connect(self._close_all_tabs)
 
         menu.exec(tab_bar.mapToGlobal(pos))
 
     def _on_tab_close(self, index):
         """Handle tab close request."""
-        if index == 0:  # Don't close welcome tab
+        if index < self.fixed_tab_count:
             return
         self._close_tab(index)
 
@@ -342,6 +542,7 @@ class MainWindow(QMainWindow):
         # Find which connection this tab belongs to
         for instance_id, conn_info in list(self.open_connections.items()):
             if conn_info.get('tab') == widget:
+                widget.stop_follow()
                 del self.open_connections[instance_id]
                 break
 
@@ -351,13 +552,13 @@ class MainWindow(QMainWindow):
     def _close_other_tabs(self, keep_index):
         """Close all tabs except the specified one."""
         # Close from end to start to maintain indices
-        for i in range(self.tab_widget.count() - 1, 0, -1):
+        for i in range(self.tab_widget.count() - 1, self.fixed_tab_count - 1, -1):
             if i != keep_index:
                 self._close_tab(i)
 
     def _close_all_tabs(self):
         """Close all connection tabs."""
-        for i in range(self.tab_widget.count() - 1, 0, -1):
+        for i in range(self.tab_widget.count() - 1, self.fixed_tab_count - 1, -1):
             self._close_tab(i)
 
     # =========================================================================
@@ -435,7 +636,8 @@ class MainWindow(QMainWindow):
         }
 
         # Add and switch to tab
-        self.tab_widget.addTab(tab, full_instance['name'])
+        index = self.tab_widget.addTab(tab, full_instance['name'])
+        self.tab_widget.tabBar().setTabData(index, theme.environment(full_instance))
         self.tab_widget.setCurrentWidget(tab)
 
         # Refresh tree to show connected status
@@ -445,7 +647,8 @@ class MainWindow(QMainWindow):
         """Create the tabbed interface for a connection."""
         container = QWidget()
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.addWidget(EnvironmentBanner(instance))
 
         # Feature tabs
         feature_tabs = QTabWidget()
@@ -454,42 +657,69 @@ class MainWindow(QMainWindow):
         instance_id = instance['id']
 
         # Logs tab
-        logs_tab = self._create_logs_tab(instance, executor)
-        feature_tabs.addTab(logs_tab, "Logs")
+        logs_tab, container.stop_follow = self._create_logs_tab(instance, executor)
+        feature_tabs.addTab(logs_tab, icons.icon('logs'), "Logs")
 
         # Database tab
         db_tab = self._create_database_tab(instance)
-        feature_tabs.addTab(db_tab, "Database")
+        feature_tabs.addTab(db_tab, icons.icon('database'), "Database")
 
         # Backup tab
         backup_tab = self._create_backup_tab(instance)
-        feature_tabs.addTab(backup_tab, "Backup")
+        feature_tabs.addTab(self._scrollable(backup_tab), icons.icon('backup'), "Backup")
 
         # Restore tab (if allowed)
+        container.refresh_restore_list = lambda: None
+        container.select_restore_file = lambda path: None
+        container.instance = instance
         if instance.get('allow_restore'):
             restore_tab = self._create_restore_tab(instance)
-            feature_tabs.addTab(restore_tab, "Restore")
+            container.refresh_restore_list = restore_tab.refresh
+            container.select_restore_file = restore_tab.select_file
+            feature_tabs.addTab(self._scrollable(restore_tab), icons.icon('restore'), "Restore")
 
         # Backup & Restore tab
         br_tab = self._create_backup_restore_tab(instance)
-        feature_tabs.addTab(br_tab, "Backup & Restore")
+        feature_tabs.addTab(self._scrollable(br_tab), icons.icon('sync'), "Backup && Restore")
 
         # History tab
-        history_tab = self._create_history_tab(instance)
-        feature_tabs.addTab(history_tab, "History")
+        history_tab, container.refresh_history = self._create_history_tab(instance)
+        feature_tabs.addTab(history_tab, icons.icon('history'), "History")
 
         # Docker Export tab
         docker_tab = self._create_docker_export_tab(instance)
-        feature_tabs.addTab(docker_tab, "Docker Export")
+        feature_tabs.addTab(self._scrollable(docker_tab), icons.icon('docker'), "Docker Export")
+
+        def refresh_pages():
+            for page in (backup_tab, br_tab, docker_tab):
+                page.refresh()
+
+        container.refresh_pages = refresh_pages
+
+        def show_page(name):
+            for index in range(feature_tabs.count()):
+                if feature_tabs.tabText(index) == name:
+                    feature_tabs.setCurrentIndex(index)
+
+        container.show_page = show_page
 
         return container
+
+    @staticmethod
+    def _scrollable(page) -> QScrollArea:
+        """Let a page scroll when the window is too short to show all of it."""
+        page.setObjectName("page")
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setWidget(page)
+        return area
 
     # =========================================================================
     # Logs Tab
     # =========================================================================
 
-    def _create_logs_tab(self, instance, executor) -> QWidget:
-        """Create the logs tab."""
+    def _create_logs_tab(self, instance, executor) -> tuple:
+        """Create the logs tab. Returns the tab and a function that stops following."""
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
@@ -508,6 +738,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(lines_combo)
 
         load_btn = QPushButton("Load")
+        icons.set_icon(load_btn, 'backup')
         toolbar.addWidget(load_btn)
 
         follow_check = QCheckBox("Follow")
@@ -518,7 +749,6 @@ class MainWindow(QMainWindow):
 
         # Log viewer
         log_viewer = LogViewer()
-        log_viewer.set_dark_mode(self.dark_mode)
         layout.addWidget(log_viewer)
 
         # Connect load button
@@ -550,550 +780,312 @@ class MainWindow(QMainWindow):
 
         load_btn.clicked.connect(load_logs)
 
-        return tab
+        # Follow. A background thread queues lines and the timer displays them.
+        lines_queue = queue.SimpleQueue()
+        follow_timer = QTimer(tab)
+        follow_timer.setInterval(200)
+
+        def show_new_lines():
+            new_lines = []
+            ended = False
+            while not lines_queue.empty():
+                line = lines_queue.get()
+                if line is None:
+                    ended = True
+                else:
+                    new_lines.append(line)
+            if new_lines:
+                log_viewer.append_lines(new_lines)
+            if ended:
+                follow_check.setChecked(False)
+                self.statusbar.showMessage("Stopped following the log")
+
+        def toggle_follow(enabled):
+            nonlocal lines_queue
+            if enabled and not log_path_edit.text().strip():
+                QMessageBox.warning(self, "Error", "Please enter a log path first")
+                follow_check.setChecked(False)
+                return
+
+            if enabled:
+                log_viewer.set_lines([])
+                # A new queue, so that a previous follow cannot add to this one
+                lines_queue = new_queue = queue.SimpleQueue()
+                lines = lines_combo.currentText()
+                try:
+                    executor.tail_file_follow(
+                        log_path_edit.text().strip(),
+                        new_queue.put,
+                        lines=10000 if lines == 'All' else int(lines),
+                        on_end=lambda: new_queue.put(None),
+                    )
+                except Exception as e:
+                    QMessageBox.warning(self, "Error", f"Failed to follow log: {e}")
+                    follow_check.setChecked(False)
+                    return
+                follow_timer.start()
+                self.statusbar.showMessage("Following the log")
+            else:
+                follow_timer.stop()
+                executor.stop_tail()
+                self.statusbar.showMessage("Stopped following the log")
+
+            for widget in (load_btn, log_path_edit, lines_combo):
+                widget.setEnabled(not enabled)
+
+        follow_timer.timeout.connect(show_new_lines)
+        follow_check.toggled.connect(toggle_follow)
+
+        return tab, lambda: follow_check.setChecked(False)
 
     # =========================================================================
     # Database Tab
     # =========================================================================
 
-    def _create_database_tab(self, instance) -> QWidget:
+    def _create_database_tab(self, instance) -> DatabasePage:
         """Create the database tab."""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Buttons
-        btn_layout = QHBoxLayout()
-        refresh_btn = QPushButton("Refresh All")
-        test_btn = QPushButton("Test Connection")
-        list_dbs_btn = QPushButton("List Databases")
-        btn_layout.addWidget(refresh_btn)
-        btn_layout.addWidget(test_btn)
-        btn_layout.addWidget(list_dbs_btn)
-        btn_layout.addStretch()
-        layout.addLayout(btn_layout)
-
-        # Info group
-        info_group = QGroupBox("Database Information")
-        info_layout = QFormLayout(info_group)
-
-        version_label = QLabel("-")
-        info_layout.addRow("PostgreSQL Version:", version_label)
-
-        db_name_label = QLabel(instance.get('db_name', '-'))
-        info_layout.addRow("Database:", db_name_label)
-
-        host_label = QLabel(f"{instance.get('db_host', '-')}:{instance.get('db_port', 5432)}")
-        info_layout.addRow("Host:", host_label)
-
-        layout.addWidget(info_group)
-
-        # Splitter for settings and results
-        splitter = QSplitter(Qt.Orientation.Vertical)
-
-        # Settings table
-        settings_group = QGroupBox("PostgreSQL Settings")
-        settings_layout = QVBoxLayout(settings_group)
-        settings_layout.setContentsMargins(5, 5, 5, 5)
-
-        settings_table = QTableWidget()
-        settings_table.setColumnCount(3)
-        settings_table.setHorizontalHeaderLabels(['Setting', 'Value', 'Unit'])
-        settings_table.horizontalHeader().setStretchLastSection(True)
-        settings_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        settings_layout.addWidget(settings_table)
-
-        splitter.addWidget(settings_group)
-
-        # Results text
-        results_group = QGroupBox("Query Results")
-        results_layout = QVBoxLayout(results_group)
-        results_layout.setContentsMargins(5, 5, 5, 5)
-        results_text = QTextEdit()
-        results_text.setReadOnly(True)
-        results_layout.addWidget(results_text)
-
-        splitter.addWidget(results_group)
-        splitter.setSizes([300, 150])
-
-        layout.addWidget(splitter)
-
-        # Connect buttons
-        def test_connection():
+        def run_tool(task):
             bench = OdooBench(conn_manager=self.instance_manager)
-            config = {
-                'db_host': instance.get('db_host', 'localhost'),
-                'db_port': instance.get('db_port', 5432),
-                'db_user': instance.get('db_user', 'odoo'),
-                'db_password': instance.get('db_password', ''),
-                'db_name': instance.get('db_name', ''),
-                'filestore_path': instance.get('filestore_path', ''),
-                # SSH settings for remote connections
-                'host': instance.get('host', 'localhost'),
-                'ssh_port': instance.get('ssh_port', 22),
-                'ssh_username': instance.get('ssh_username', ''),
-                'ssh_password': instance.get('ssh_password', ''),
-                'ssh_key_path': instance.get('ssh_key_path', ''),
-            }
-            # Add SSH flags for remote filestore testing
-            if not instance.get('is_local') and instance.get('ssh_username'):
-                config['use_ssh'] = True
-                config['ssh_connection_id'] = instance['id']
-
-            success, message = bench.test_connection(config)
-            results_text.setText(message)
-            if success:
-                QMessageBox.information(self, "Connection Test", "Connection successful!")
-            else:
-                QMessageBox.warning(self, "Connection Test", message)
-
-        def list_databases():
-            bench = OdooBench(conn_manager=self.instance_manager)
-            config = {
-                'db_host': instance.get('db_host', 'localhost'),
-                'db_port': instance.get('db_port', 5432),
-                'db_user': instance.get('db_user', 'odoo'),
-                'db_password': instance.get('db_password', ''),
-            }
             try:
-                databases = bench.list_databases(config)
-                if databases:
-                    results_text.setText("Databases:\n" + "\n".join(f"  • {db}" for db in databases))
-                else:
-                    results_text.setText("No databases found")
-            except Exception as e:
-                results_text.setText(f"Error listing databases: {e}")
+                return task(bench, get_backup_config(instance))
+            finally:
+                bench.cleanup()
 
-        def refresh_all():
-            bench = OdooBench(conn_manager=self.instance_manager)
-            config = {
-                'db_host': instance.get('db_host', 'localhost'),
-                'db_port': instance.get('db_port', 5432),
-                'db_user': instance.get('db_user', 'odoo'),
-                'db_password': instance.get('db_password', ''),
-                'db_name': instance.get('db_name', 'postgres'),
-            }
-            try:
-                # Get PostgreSQL version
-                version = bench.get_pg_version(config)
-                version_label.setText(version or "-")
+        def load_instances():
+            manager = self.instance_manager
+            return [manager.get_instance(i['id']) for i in manager.list_instances()]
 
-                # Get PostgreSQL settings
-                settings = bench.get_pg_settings(config)
-                settings_table.setRowCount(len(settings))
-                for i, (name, value, unit) in enumerate(settings):
-                    settings_table.setItem(i, 0, QTableWidgetItem(name))
-                    settings_table.setItem(i, 1, QTableWidgetItem(value))
-                    settings_table.setItem(i, 2, QTableWidgetItem(unit or ""))
-                settings_table.resizeColumnsToContents()
-
-                results_text.setText("Refresh complete")
-            except Exception as e:
-                results_text.setText(f"Error: {e}")
-
-        test_btn.clicked.connect(test_connection)
-        list_dbs_btn.clicked.connect(list_databases)
-        refresh_btn.clicked.connect(refresh_all)
-
-        return tab
+        return DatabasePage(instance, run_tool, load_instances)
 
     # =========================================================================
     # Backup Tab
     # =========================================================================
 
-    def _create_backup_tab(self, instance) -> QWidget:
+    def _create_backup_tab(self, instance) -> BackupPage:
         """Create the backup tab."""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
+        source = get_backup_config(instance)
 
-        # Backup type
-        type_group = QGroupBox("Backup Type")
-        type_layout = QHBoxLayout(type_group)
+        def load_status():
+            overview = self._load_dashboard()[1]
+            return None if overview.error else overview.by_instance.get(instance['id'])
 
-        type_combo = QComboBox()
-        type_combo.addItems(['Full Backup', 'Database Only', 'Filestore Only'])
-        type_layout.addWidget(type_combo)
-        type_layout.addStretch()
+        page = BackupPage(source, self.backup_directory, load_status)
 
-        layout.addWidget(type_group)
+        def start_backup(options):
+            config = {**source, **options}
+            self._run_operation(
+                'backup', "Backup", [instance['id']], page.progress, page.start_btn,
+                lambda **callbacks: OdooBench(conn_manager=self.instance_manager, **callbacks),
+                lambda bench: bench.backup(config),
+                lambda path: f"{instance['name']} was saved to:\n{path}",
+            )
 
-        # Destination
-        dest_group = QGroupBox("Destination")
-        dest_layout = QHBoxLayout(dest_group)
+        page.start_requested.connect(start_backup)
+        page.refresh()
+        return page
 
-        dest_edit = QLineEdit()
-        dest_edit.setText(self.backup_directory)
-        dest_layout.addWidget(dest_edit)
+    def _run_operation(self, operation_type, label, instance_ids, progress, start_btn,
+                       create_tool, run, describe, backup_file=None):
+        """Run a long operation in the background, then record and show the result.
 
-        browse_btn = QPushButton("Browse...")
-        browse_btn.clicked.connect(lambda: self._browse_directory(dest_edit))
-        dest_layout.addWidget(browse_btn)
+        Args:
+            operation_type: Type to record in the history
+            label: Name to show to the user, e.g. "Backup"
+            instance_ids: Connections whose history should list the operation
+            progress: ProgressWidget to update
+            start_btn: Button to disable while running
+            create_tool: Called with progress_callback and log_callback. Returns an
+                object with cancel() and cleanup() methods.
+            run: Called with that object in the background. Returns the path of the
+                file it created, if any.
+            describe: Called with that path. Returns the success message.
+            backup_file: File to record in the history if run returns none
+        """
+        log_lines = []
 
-        layout.addWidget(dest_group)
+        def log(message, level="info"):
+            log_lines.append(str(message))
+            progress.add_log(str(message), level)
 
-        # Start button
-        start_btn = QPushButton("Start Backup")
-        start_btn.setStyleSheet("font-weight: bold; padding: 10px;")
-        layout.addWidget(start_btn)
+        try:
+            tool = create_tool(progress_callback=progress.set_progress, log_callback=log)
+        except Exception as e:
+            QMessageBox.critical(self, f"{label} Failed", str(e))
+            return
 
-        # Progress
-        progress = ProgressWidget(show_cancel=True)
-        progress.set_dark_mode(self.dark_mode)
-        layout.addWidget(progress)
+        start_btn.setEnabled(False)
+        for instance_id in instance_ids:
+            self.running_operations.setdefault(instance_id, []).append(label)
+        progress.start()
+        progress.cancelled.connect(tool.cancel)
+        signals = WorkerSignals(self)
 
-        # Connect start button
-        def start_backup():
-            backup_type = type_combo.currentText()
-            backup_dir = dest_edit.text()
+        def work():
+            started = time.monotonic()
+            path = None
+            try:
+                path = run(tool)
+                status, message = 'success', describe(path)
+                log(message, "success")
+            except OperationCancelled as e:
+                status, message = 'cancelled', str(e)
+                log(message, "warning")
+            except Exception as e:
+                status, message = 'failed', str(e) or type(e).__name__
+                log(f"Error: {message}", "error")
+            finally:
+                tool.cleanup()
 
-            config = {
-                'db_name': instance.get('db_name'),
-                'db_host': instance.get('db_host', 'localhost'),
-                'db_port': instance.get('db_port', 5432),
-                'db_user': instance.get('db_user', 'odoo'),
-                'db_password': instance.get('db_password', ''),
-                'filestore_path': instance.get('filestore_path', ''),
-                'backup_dir': backup_dir,
-                'db_only': backup_type == 'Database Only',
-                'filestore_only': backup_type == 'Filestore Only',
-            }
+            minutes, seconds = divmod(int(time.monotonic() - started), 60)
+            log(f"Total time: {minutes}m {seconds}s")
 
-            # Add SSH config if needed
-            if not instance.get('is_local') and instance.get('ssh_username'):
-                config['use_ssh'] = True
-                config['ssh_connection_id'] = instance['id']
-
-            start_btn.setEnabled(False)
-            progress.clear()
-
-            def run_backup():
+            for instance_id in instance_ids:
                 try:
-                    bench = OdooBench(
-                        progress_callback=lambda v, m: progress.set_progress(v, m),
-                        log_callback=lambda m, l: progress.add_log(m, l),
-                        conn_manager=self.instance_manager
+                    self.instance_manager.save_operation_log(
+                        instance_id, operation_type, status, '\n'.join(log_lines), path or backup_file
                     )
-                    result = bench.backup(config)
-                    self._on_backup_complete(instance, result, progress, start_btn)
                 except Exception as e:
-                    self._on_backup_error(str(e), progress, start_btn)
+                    log(f"Could not save to history: {e}", "warning")
 
-            threading.Thread(target=run_backup, daemon=True).start()
+            # Widgets and dialogs may only be used on the main thread
+            signals.finished.emit(status, message)
 
-        start_btn.clicked.connect(start_backup)
-
-        return tab
-
-    def _on_backup_complete(self, instance, result, progress, start_btn):
-        """Handle backup completion."""
-        def update():
-            progress.set_complete(True)
-            progress.add_log(f"Backup saved to: {result}", "success")
+        def finish(status, message):
+            progress.cancelled.disconnect()
             start_btn.setEnabled(True)
-            QMessageBox.information(self, "Backup Complete", f"Backup saved to:\n{result}")
+            signals.deleteLater()
+            for instance_id in instance_ids:
+                self.running_operations[instance_id].remove(label)
+                if instance_id in self.open_connections:
+                    self.open_connections[instance_id]['tab'].refresh_history()
+            self._refresh_backup_lists()
 
-        QTimer.singleShot(0, update)
+            if status == 'success':
+                progress.set_progress(100)
+                progress.finish(f"{label} complete")
+                self._notify(f"{label} Complete", message, show_files=operation_type != 'restore')
+            elif status == 'cancelled':
+                progress.finish(f"{label} cancelled")
+                QMessageBox.warning(self, f"{label} Cancelled", message)
+            else:
+                progress.finish(f"{label} failed")
+                QMessageBox.critical(self, f"{label} Failed", message)
 
-    def _on_backup_error(self, error, progress, start_btn):
-        """Handle backup error."""
-        def update():
-            progress.add_log(f"Error: {error}", "error")
-            start_btn.setEnabled(True)
-            QMessageBox.critical(self, "Backup Failed", error)
-
-        QTimer.singleShot(0, update)
+        signals.finished.connect(finish)
+        threading.Thread(target=work, daemon=True).start()
 
     # =========================================================================
     # Restore Tab
     # =========================================================================
 
-    def _create_restore_tab(self, instance) -> QWidget:
+    def _create_restore_tab(self, instance) -> RestorePage:
         """Create the restore tab."""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
+        target = get_backup_config(instance)
+        page = RestorePage(target, self._load_backup_files)
 
-        # File selection
-        file_group = QGroupBox("Backup File")
-        file_layout = QHBoxLayout(file_group)
-
-        file_edit = QLineEdit()
-        file_edit.setPlaceholderText("Select backup file...")
-        file_layout.addWidget(file_edit)
-
-        browse_btn = QPushButton("Browse...")
-        browse_btn.clicked.connect(lambda: self._browse_backup_file(file_edit))
-        file_layout.addWidget(browse_btn)
-
-        layout.addWidget(file_group)
-
-        # Recent backups
-        recent_group = QGroupBox("Recent Backups")
-        recent_layout = QVBoxLayout(recent_group)
-
-        recent_list = QListWidget()
-        recent_list.setMaximumHeight(150)
-        recent_layout.addWidget(recent_list)
-
-        refresh_btn = QPushButton("Refresh")
-        recent_layout.addWidget(refresh_btn)
-
-        layout.addWidget(recent_group)
-
-        # Options
-        options_group = QGroupBox("Options")
-        options_layout = QVBoxLayout(options_group)
-
-        type_combo = QComboBox()
-        type_combo.addItems(['Full Restore', 'Database Only', 'Filestore Only'])
-        options_layout.addWidget(type_combo)
-
-        neutralize_check = QCheckBox("Neutralize database after restore")
-        neutralize_check.setChecked(True)
-        options_layout.addWidget(neutralize_check)
-
-        layout.addWidget(options_group)
-
-        # Start button
-        start_btn = QPushButton("Start Restore")
-        start_btn.setStyleSheet("font-weight: bold; padding: 10px;")
-        layout.addWidget(start_btn)
-
-        # Progress
-        progress = ProgressWidget(show_cancel=True)
-        progress.set_dark_mode(self.dark_mode)
-        layout.addWidget(progress)
-
-        # Load recent backups
-        def refresh_recent():
-            recent_list.clear()
-            if os.path.exists(self.backup_directory):
-                files = sorted(
-                    [f for f in os.listdir(self.backup_directory) if f.endswith('.tar.gz')],
-                    reverse=True
-                )[:10]
-                for f in files:
-                    recent_list.addItem(f)
-
-        refresh_btn.clicked.connect(refresh_recent)
-        recent_list.itemDoubleClicked.connect(
-            lambda item: file_edit.setText(os.path.join(self.backup_directory, item.text()))
-        )
-
-        # Connect start button
-        def start_restore():
-            backup_file = file_edit.text()
-            if not backup_file or not os.path.exists(backup_file):
-                QMessageBox.warning(self, "Error", "Please select a valid backup file")
+        def start_restore(f, options):
+            config = {**target, **options}
+            backup_file = f.backup.path
+            source = f"Backup: {f.title}, {format_age(f.backup.created).lower()}\nFile: {os.path.basename(backup_file)}"
+            if not self._confirm_overwrite(instance, source, config):
                 return
 
-            restore_type = type_combo.currentText()
-            neutralize = neutralize_check.isChecked()
+            def run(bench):
+                bench.restore(config, backup_file)
 
-            config = {
-                'db_name': instance.get('db_name'),
-                'db_host': instance.get('db_host', 'localhost'),
-                'db_port': instance.get('db_port', 5432),
-                'db_user': instance.get('db_user', 'odoo'),
-                'db_password': instance.get('db_password', ''),
-                'filestore_path': instance.get('filestore_path', ''),
-                'neutralize': neutralize,
-                'db_only': restore_type == 'Database Only',
-                'filestore_only': restore_type == 'Filestore Only',
-            }
+            self._run_operation(
+                'restore', "Restore", [instance['id']], page.progress, page.start_btn,
+                lambda **callbacks: OdooBench(conn_manager=self.instance_manager, **callbacks),
+                run,
+                lambda _: f"The backup was restored to {instance['name']}.",
+                backup_file=backup_file,
+            )
 
-            if not instance.get('is_local') and instance.get('ssh_username'):
-                config['use_ssh'] = True
-                config['ssh_connection_id'] = instance['id']
+        page.start_requested.connect(start_restore)
+        page.refresh()
+        return page
 
-            start_btn.setEnabled(False)
-            progress.clear()
+    def _confirm_overwrite(self, dest, source_text, dest_config) -> bool:
+        """Ask before a restore overwrites the destination. Defaults to No."""
+        lines = [
+            source_text,
+            f"Destination: {dest['name']}",
+            "",
+            "This will PERMANENTLY DELETE and replace:",
+        ]
+        if not dest_config['filestore_only']:
+            lines.append(f"  • Database: {dest_config['db_name']} @ {dest_config['db_host']}")
+        if not dest_config['db_only'] and dest_config['filestore_path']:
+            lines.append(f"  • Filestore of {dest_config['db_name']} in {dest_config['filestore_path']}")
+        if not dest_config['filestore_only']:
+            lines.append("")
+            if dest_config['neutralize']:
+                lines.append("The restored database will be neutralized.")
+            else:
+                lines.append(
+                    "WARNING: Neutralize is OFF. Emails, scheduled actions and "
+                    "payments will be live in the restored database."
+                )
+        lines += ["", "Do you want to continue?"]
 
-            def run_restore():
-                try:
-                    bench = OdooBench(
-                        progress_callback=lambda v, m: progress.set_progress(v, m),
-                        log_callback=lambda m, l: progress.add_log(m, l),
-                        conn_manager=self.instance_manager
-                    )
-                    bench.restore(config, backup_file)
-                    self._on_restore_complete(progress, start_btn)
-                except Exception as e:
-                    self._on_restore_error(str(e), progress, start_btn)
-
-            threading.Thread(target=run_restore, daemon=True).start()
-
-        start_btn.clicked.connect(start_restore)
-
-        # Initial load
-        refresh_recent()
-
-        return tab
-
-    def _on_restore_complete(self, progress, start_btn):
-        """Handle restore completion."""
-        def update():
-            progress.set_complete(True)
-            progress.add_log("Restore completed successfully!", "success")
-            start_btn.setEnabled(True)
-            QMessageBox.information(self, "Restore Complete", "Database restored successfully!")
-
-        QTimer.singleShot(0, update)
-
-    def _on_restore_error(self, error, progress, start_btn):
-        """Handle restore error."""
-        def update():
-            progress.add_log(f"Error: {error}", "error")
-            start_btn.setEnabled(True)
-            QMessageBox.critical(self, "Restore Failed", error)
-
-        QTimer.singleShot(0, update)
+        reply = QMessageBox.warning(
+            self, "Confirm Restore", "\n".join(lines),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
 
     # =========================================================================
     # Backup & Restore Tab
     # =========================================================================
 
-    def _create_backup_restore_tab(self, instance) -> QWidget:
+    def _create_backup_restore_tab(self, instance) -> BackupRestorePage:
         """Create the backup & restore tab."""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
+        def load():
+            manager = self.instance_manager
+            allowed = [i['id'] for i in manager.list_instances() if i.get('allow_restore')]
+            return self.backup_directory, [manager.get_instance(instance_id) for instance_id in allowed]
 
-        # Destination selection
-        dest_group = QGroupBox("Destination Connection")
-        dest_layout = QFormLayout(dest_group)
+        page = BackupRestorePage(instance, load)
 
-        dest_combo = QComboBox()
-        dest_layout.addRow("Restore to:", dest_combo)
+        def start_backup_restore(dest_id, options):
+            dest = self.instance_manager.get_instance(dest_id)
+            source_config = {**get_backup_config(instance), **options, 'backup_dir': self.backup_directory}
+            dest_config = {**get_backup_config(dest), **options}
 
-        dest_info = QLabel("-")
-        dest_layout.addRow("Info:", dest_info)
-
-        layout.addWidget(dest_group)
-
-        # Options
-        options_group = QGroupBox("Options")
-        options_layout = QVBoxLayout(options_group)
-
-        type_combo = QComboBox()
-        type_combo.addItems(['Full Backup & Restore', 'Database Only', 'Filestore Only'])
-        options_layout.addWidget(type_combo)
-
-        neutralize_check = QCheckBox("Neutralize destination after restore")
-        neutralize_check.setChecked(True)
-        options_layout.addWidget(neutralize_check)
-
-        layout.addWidget(options_group)
-
-        # Start button
-        start_btn = QPushButton("Start Backup & Restore")
-        start_btn.setStyleSheet("font-weight: bold; padding: 10px;")
-        layout.addWidget(start_btn)
-
-        # Progress
-        progress = ProgressWidget(show_cancel=True)
-        progress.set_dark_mode(self.dark_mode)
-        layout.addWidget(progress)
-
-        # Refresh destinations
-        def refresh_destinations():
-            dest_combo.clear()
-            instances = self.instance_manager.list_instances()
-            for inst in instances:
-                if inst.get('allow_restore') and inst['id'] != instance['id']:
-                    dest_combo.addItem(inst['name'], inst['id'])
-
-        def update_dest_info():
-            idx = dest_combo.currentIndex()
-            if idx >= 0:
-                dest_id = dest_combo.currentData()
-                dest = self.instance_manager.get_instance(dest_id)
-                if dest:
-                    dest_info.setText(f"{dest.get('db_name', '')} @ {dest.get('db_host', '')}")
-
-        dest_combo.currentIndexChanged.connect(update_dest_info)
-
-        # Connect start button
-        def start_backup_restore():
-            if dest_combo.currentIndex() < 0:
-                QMessageBox.warning(self, "Error", "Please select a destination")
+            source = f"Source: {instance['name']} ({instance.get('db_name')} @ {instance.get('db_host')})"
+            if not self._confirm_overwrite(dest, source, dest_config):
                 return
 
-            dest_id = dest_combo.currentData()
-            dest = self.instance_manager.get_instance(dest_id)
+            # The destination was overwritten, so its history should show this too
+            self._run_operation(
+                'backup_restore', "Backup & Restore", [instance['id'], dest['id']], page.progress, page.start_btn,
+                lambda **callbacks: OdooBench(conn_manager=self.instance_manager, **callbacks),
+                lambda bench: bench.backup_and_restore(source_config, dest_config),
+                lambda path: f"{instance['name']} was restored to {dest['name']}.\n\nBackup saved to:\n{path}",
+            )
 
-            br_type = type_combo.currentText()
-            neutralize = neutralize_check.isChecked()
-
-            source_config = {
-                'db_name': instance.get('db_name'),
-                'db_host': instance.get('db_host', 'localhost'),
-                'db_port': instance.get('db_port', 5432),
-                'db_user': instance.get('db_user', 'odoo'),
-                'db_password': instance.get('db_password', ''),
-                'filestore_path': instance.get('filestore_path', ''),
-                'backup_dir': self.backup_directory,
-                'db_only': 'Database' in br_type,
-                'filestore_only': 'Filestore' in br_type,
-            }
-
-            dest_config = {
-                'db_name': dest.get('db_name'),
-                'db_host': dest.get('db_host', 'localhost'),
-                'db_port': dest.get('db_port', 5432),
-                'db_user': dest.get('db_user', 'odoo'),
-                'db_password': dest.get('db_password', ''),
-                'filestore_path': dest.get('filestore_path', ''),
-                'neutralize': neutralize,
-                'db_only': 'Database' in br_type,
-                'filestore_only': 'Filestore' in br_type,
-            }
-
-            # Add SSH config if needed
-            if not instance.get('is_local') and instance.get('ssh_username'):
-                source_config['use_ssh'] = True
-                source_config['ssh_connection_id'] = instance['id']
-
-            if not dest.get('is_local') and dest.get('ssh_username'):
-                dest_config['use_ssh'] = True
-                dest_config['ssh_connection_id'] = dest['id']
-
-            start_btn.setEnabled(False)
-            progress.clear()
-
-            def run_br():
-                try:
-                    bench = OdooBench(
-                        progress_callback=lambda v, m: progress.set_progress(v, m),
-                        log_callback=lambda m, l: progress.add_log(m, l),
-                        conn_manager=self.instance_manager
-                    )
-                    bench.backup_and_restore(source_config, dest_config)
-                    self._on_restore_complete(progress, start_btn)
-                except Exception as e:
-                    self._on_restore_error(str(e), progress, start_btn)
-
-            threading.Thread(target=run_br, daemon=True).start()
-
-        start_btn.clicked.connect(start_backup_restore)
-
-        # Initial load
-        refresh_destinations()
-        update_dest_info()
-
-        return tab
+        page.start_requested.connect(start_backup_restore)
+        page.refresh()
+        return page
 
     # =========================================================================
     # History Tab
     # =========================================================================
 
-    def _create_history_tab(self, instance) -> QWidget:
-        """Create the history tab."""
+    def _create_history_tab(self, instance) -> tuple:
+        """Create the history tab. Returns the tab and a function that reloads it."""
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
         # Header
         header = QHBoxLayout()
-        header.addWidget(QLabel("Operation History"))
+        history_label = QLabel("Operation History")
+        history_label.setProperty('kind', 'heading')
+        header.addWidget(history_label)
         header.addStretch()
         refresh_btn = QPushButton("Refresh")
+        icons.set_icon(refresh_btn, 'refresh')
         header.addWidget(refresh_btn)
         layout.addLayout(header)
 
@@ -1102,6 +1094,9 @@ class MainWindow(QMainWindow):
         ops_table.setColumnCount(4)
         ops_table.setHorizontalHeaderLabels(['Date', 'Operation', 'Status', 'Backup File'])
         ops_table.horizontalHeader().setStretchLastSection(True)
+        for column in range(3):
+            ops_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        theme.style_table(ops_table)
         ops_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         ops_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         layout.addWidget(ops_table)
@@ -1111,7 +1106,7 @@ class MainWindow(QMainWindow):
         log_layout = QVBoxLayout(log_group)
         log_text = QTextEdit()
         log_text.setReadOnly(True)
-        log_text.setFont(QFont("monospace", 9))
+        log_text.setProperty('kind', 'log')
         log_layout.addWidget(log_text)
         layout.addWidget(log_group)
 
@@ -1131,10 +1126,10 @@ class MainWindow(QMainWindow):
                 completed = log.get('completed_at', '')
                 if completed:
                     try:
-                        from datetime import datetime
-                        dt = datetime.fromisoformat(completed.replace('Z', '+00:00'))
-                        date_str = dt.strftime('%Y-%m-%d %H:%M:%S')
-                    except:
+                        # SQLite stores UTC
+                        dt = datetime.fromisoformat(completed).replace(tzinfo=timezone.utc)
+                        date_str = dt.astimezone().strftime('%Y-%m-%d %H:%M:%S')
+                    except ValueError:
                         date_str = completed
                 else:
                     date_str = 'Unknown'
@@ -1157,7 +1152,7 @@ class MainWindow(QMainWindow):
                 row = indexes[0].row()
                 log = logs_data.get(row)
                 if log:
-                    log_text.setText(log.get('log_text', 'No log content available'))
+                    log_text.setPlainText(log.get('log_text') or 'No log content available')
 
         refresh_btn.clicked.connect(refresh_history)
         ops_table.selectionModel().selectionChanged.connect(on_select)
@@ -1165,243 +1160,41 @@ class MainWindow(QMainWindow):
         # Initial load
         refresh_history()
 
-        return tab
+        return tab, refresh_history
 
     # =========================================================================
     # Docker Export Tab
     # =========================================================================
 
-    def _create_docker_export_tab(self, instance) -> QWidget:
+    def _create_docker_export_tab(self, instance) -> DockerExportPage:
         """Create the Docker Export tab."""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
+        page = DockerExportPage(instance, self.instance_manager, lambda: self.backup_directory)
 
-        # Header
-        header = QHBoxLayout()
-        header.addWidget(QLabel("Docker Export"))
-        header.addWidget(QLabel(" - Create a self-contained Docker package"))
-        header.addStretch()
-        layout.addLayout(header)
-
-        # Profile selection
-        profile_group = QGroupBox("Export Profile")
-        profile_layout = QHBoxLayout(profile_group)
-
-        profile_combo = QComboBox()
-        profile_combo.setMinimumWidth(300)
-        profile_layout.addWidget(profile_combo)
-
-        new_btn = QPushButton("New")
-        edit_btn = QPushButton("Edit")
-        delete_btn = QPushButton("Delete")
-        profile_layout.addWidget(new_btn)
-        profile_layout.addWidget(edit_btn)
-        profile_layout.addWidget(delete_btn)
-        profile_layout.addStretch()
-
-        layout.addWidget(profile_group)
-
-        # Profile summary
-        summary_group = QGroupBox("Profile Summary")
-        summary_layout = QFormLayout(summary_group)
-
-        source_dir_label = QLabel("-")
-        summary_layout.addRow("Source Directory:", source_dir_label)
-
-        subdirs_label = QLabel("-")
-        summary_layout.addRow("Subdirectories:", subdirs_label)
-
-        python_label = QLabel("-")
-        summary_layout.addRow("Python Version:", python_label)
-
-        pg_label = QLabel("-")
-        summary_layout.addRow("PostgreSQL:", pg_label)
-
-        port_label = QLabel("-")
-        summary_layout.addRow("Odoo Port:", port_label)
-
-        layout.addWidget(summary_group)
-
-        # Export button
-        export_btn = QPushButton("Start Docker Export")
-        export_btn.setStyleSheet("font-weight: bold; padding: 10px;")
-        layout.addWidget(export_btn)
-
-        # Progress
-        progress = ProgressWidget(show_cancel=True)
-        progress.set_dark_mode(self.dark_mode)
-        layout.addWidget(progress)
-
-        # Functions
-        def refresh_profiles():
-            profile_combo.clear()
-            profiles = self.instance_manager.list_docker_export_profiles(odoo_instance_id=instance['id'])
-            for p in profiles:
-                profile_combo.addItem(p['name'], p['id'])
-
-        def update_summary():
-            idx = profile_combo.currentIndex()
-            if idx < 0:
-                source_dir_label.setText("-")
-                subdirs_label.setText("-")
-                python_label.setText("-")
-                pg_label.setText("-")
-                port_label.setText("-")
-                return
-
-            profile = self.instance_manager.get_docker_export_profile(profile_combo.currentData())
-            if profile:
-                source_dir_label.setText(profile.get('source_base_dir', '-'))
-                subdirs = profile.get('source_subdirs', '[]')
-                try:
-                    subdirs_list = json.loads(subdirs) if isinstance(subdirs, str) else subdirs
-                    subdirs_label.setText(', '.join(subdirs_list[:3]) + ('...' if len(subdirs_list) > 3 else ''))
-                except:
-                    subdirs_label.setText('-')
-                python_label.setText(profile.get('python_version', '3.12'))
-                pg_label.setText(profile.get('postgres_version', '16'))
-                port_label.setText(str(profile.get('odoo_port', 8069)))
-
-        def new_profile():
-            dialog = DockerExportProfileDialog(self, self.instance_manager, instance)
-            if dialog.exec() and dialog.result:
-                refresh_profiles()
-                # Select the new profile
-                idx = profile_combo.findText(dialog.result)
-                if idx >= 0:
-                    profile_combo.setCurrentIndex(idx)
-
-        def edit_profile():
-            if profile_combo.currentIndex() < 0:
-                QMessageBox.warning(self, "No Profile", "Please select a profile to edit")
-                return
-            profile = self.instance_manager.get_docker_export_profile(profile_combo.currentData())
-            if profile:
-                dialog = DockerExportProfileDialog(self, self.instance_manager, instance, profile)
-                if dialog.exec() and dialog.result:
-                    refresh_profiles()
-                    idx = profile_combo.findText(dialog.result)
-                    if idx >= 0:
-                        profile_combo.setCurrentIndex(idx)
-
-        def delete_profile():
-            if profile_combo.currentIndex() < 0:
-                QMessageBox.warning(self, "No Profile", "Please select a profile to delete")
-                return
-            name = profile_combo.currentText()
-            reply = QMessageBox.question(
-                self, "Confirm Delete",
-                f"Are you sure you want to delete profile '{name}'?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                self.instance_manager.delete_docker_export_profile(profile_combo.currentData())
-                refresh_profiles()
-
-        def start_export():
-            if profile_combo.currentIndex() < 0:
-                QMessageBox.warning(self, "No Profile", "Please select or create a Docker export profile first")
-                return
-
-            profile = self.instance_manager.get_docker_export_profile(profile_combo.currentData())
-            if not profile:
-                QMessageBox.warning(self, "Error", "Profile not found")
-                return
-
+        def start_export(profile):
             source_config = {
-                'db_name': instance.get('db_name'),
-                'db_host': instance.get('db_host', 'localhost'),
-                'db_port': instance.get('db_port', 5432),
-                'db_user': instance.get('db_user', 'odoo'),
-                'db_password': instance.get('db_password', ''),
-                'filestore_path': instance.get('filestore_path', ''),
+                **get_backup_config(instance),
                 'is_local': instance.get('is_local', False),
                 'host': instance.get('host'),
                 'ssh_port': instance.get('ssh_port', 22),
                 'ssh_username': instance.get('ssh_username'),
                 'ssh_password': instance.get('ssh_password'),
                 'ssh_key_path': instance.get('ssh_key_path'),
-                # PG server SSH (for running pg_dump directly on PG server)
-                'pg_ssh_host': instance.get('pg_ssh_host'),
-                'pg_ssh_port': instance.get('pg_ssh_port'),
-                'pg_ssh_username': instance.get('pg_ssh_username'),
-                'pg_ssh_password': instance.get('pg_ssh_password'),
-                'pg_ssh_key_path': instance.get('pg_ssh_key_path'),
             }
 
-            if not source_config['is_local'] and source_config.get('ssh_username'):
-                source_config['use_ssh'] = True
-                source_config['ssh_connection_id'] = instance['id']
+            def create_exporter(**callbacks):
+                from ..docker.exporter import DockerExporter
+                return DockerExporter(conn_manager=self.instance_manager, **callbacks)
 
-            if not profile.get('output_dir'):
-                profile['output_dir'] = self.backup_directory
+            self._run_operation(
+                'docker_export', "Docker Export", [instance['id']], page.progress, page.start_btn,
+                create_exporter,
+                lambda exporter: exporter.export(source_config, profile),
+                lambda path: f"{instance['name']} was exported to:\n{path}",
+            )
 
-            export_btn.setEnabled(False)
-            progress.clear()
-
-            def run_export():
-                try:
-                    from ..docker.exporter import DockerExporter
-                    exporter = DockerExporter(
-                        progress_callback=lambda v, m: progress.set_progress(v, m),
-                        log_callback=lambda m, l: progress.add_log(m, l),
-                        conn_manager=self.instance_manager
-                    )
-                    result = exporter.export(source_config, profile)
-
-                    def on_complete():
-                        progress.set_complete(True)
-                        progress.add_log(f"Export saved to: {result}", "success")
-                        export_btn.setEnabled(True)
-                        QMessageBox.information(self, "Export Complete", f"Docker export saved to:\n{result}")
-
-                    QTimer.singleShot(0, on_complete)
-
-                except Exception as e:
-                    def on_error():
-                        progress.add_log(f"Error: {e}", "error")
-                        export_btn.setEnabled(True)
-                        QMessageBox.critical(self, "Export Failed", str(e))
-
-                    QTimer.singleShot(0, on_error)
-
-            threading.Thread(target=run_export, daemon=True).start()
-
-        # Connect signals
-        new_btn.clicked.connect(new_profile)
-        edit_btn.clicked.connect(edit_profile)
-        delete_btn.clicked.connect(delete_profile)
-        export_btn.clicked.connect(start_export)
-        profile_combo.currentIndexChanged.connect(update_summary)
-
-        # Initial load
-        refresh_profiles()
-        update_summary()
-
-        return tab
-
-    # =========================================================================
-    # Helper Methods
-    # =========================================================================
-
-    def _browse_directory(self, line_edit):
-        """Browse for a directory."""
-        directory = QFileDialog.getExistingDirectory(
-            self, "Select Directory",
-            line_edit.text() or os.path.expanduser("~")
-        )
-        if directory:
-            line_edit.setText(directory)
-
-    def _browse_backup_file(self, line_edit):
-        """Browse for a backup file."""
-        filepath, _ = QFileDialog.getOpenFileName(
-            self, "Select Backup File",
-            self.backup_directory,
-            "Backup Files (*.tar.gz);;All Files (*)"
-        )
-        if filepath:
-            line_edit.setText(filepath)
+        page.start_requested.connect(start_export)
+        page.refresh()
+        return page
 
     # =========================================================================
     # Settings & Theme
@@ -1412,124 +1205,79 @@ class MainWindow(QMainWindow):
         settings = {
             'backup_directory': self.backup_directory,
             'font_size': self.font_size,
-            'dark_mode': self.dark_mode,
+            'theme': self.theme,
+            'backup_warning_days': self.backup_warning_days,
+            'check_updates': self.check_updates,
         }
         dialog = SettingsDialog(self, settings)
         if dialog.exec():
             new_settings = dialog.get_settings()
             self.backup_directory = new_settings['backup_directory']
             self.font_size = new_settings['font_size']
-            self.dark_mode = new_settings['dark_mode']
+            self.theme = new_settings['theme']
+            self.backup_warning_days = new_settings['backup_warning_days']
+            self.check_updates = new_settings['check_updates']
             self._save_settings()
             self._apply_theme()
-            self._apply_font_size()
-
-    def _apply_font_size(self):
-        """Apply font size to the application."""
-        font = QApplication.font()
-        font.setPointSize(self.font_size)
-        QApplication.setFont(font)
-        # Force update on all widgets
-        for widget in QApplication.allWidgets():
-            widget.setFont(font)
+            self._refresh_backup_lists()
 
     def _apply_theme(self):
-        """Apply dark or light theme."""
-        if self.dark_mode:
-            self.setStyleSheet("""
-                QMainWindow, QWidget {
-                    background-color: #2b2b2b;
-                    color: #a9b7c6;
-                }
-                QTreeWidget, QTableWidget, QListWidget, QTextEdit, QLineEdit, QComboBox, QSpinBox {
-                    background-color: #313335;
-                    color: #a9b7c6;
-                    border: 1px solid #3c3f41;
-                }
-                QGroupBox {
-                    border: 1px solid #3c3f41;
-                    margin-top: 10px;
-                    padding-top: 10px;
-                }
-                QGroupBox::title {
-                    color: #a9b7c6;
-                }
-                QPushButton {
-                    background-color: #3c3f41;
-                    color: #a9b7c6;
-                    border: 1px solid #555;
-                    padding: 5px 15px;
-                    border-radius: 3px;
-                }
-                QPushButton:hover {
-                    background-color: #4c5052;
-                }
-                QPushButton:pressed {
-                    background-color: #2d2d2d;
-                }
-                QTabWidget::pane {
-                    border: 1px solid #3c3f41;
-                }
-                QTabBar::tab {
-                    background-color: #3c3f41;
-                    color: #a9b7c6;
-                    padding: 8px 16px;
-                    border: 1px solid #3c3f41;
-                }
-                QTabBar::tab:selected {
-                    background-color: #2b2b2b;
-                }
-                QMenuBar {
-                    background-color: #3c3f41;
-                    color: #a9b7c6;
-                }
-                QMenuBar::item:selected {
-                    background-color: #4c5052;
-                }
-                QMenu {
-                    background-color: #3c3f41;
-                    color: #a9b7c6;
-                }
-                QMenu::item:selected {
-                    background-color: #4c5052;
-                }
-                QProgressBar {
-                    border: 1px solid #3c3f41;
-                    background-color: #313335;
-                }
-                QProgressBar::chunk {
-                    background-color: #629755;
-                }
-                QCheckBox {
-                    color: #a9b7c6;
-                }
-                QLabel {
-                    color: #a9b7c6;
-                }
-                QHeaderView::section {
-                    background-color: #3c3f41;
-                    color: #a9b7c6;
-                    border: 1px solid #2b2b2b;
-                }
-            """)
-        else:
-            self.setStyleSheet("")
+        """Apply the theme and font size."""
+        theme.apply(self.theme, self.font_size)
+        for viewer in self.findChildren(LogViewer):
+            viewer.refresh_colors()
+        self.conn_tree.doItemsLayout()
 
     def _show_about(self):
         """Show about dialog."""
         dialog = AboutDialog(self)
         dialog.exec()
 
+    def check_for_updates(self, asked: bool = False):
+        """Look for a new version in the background. If the user did not ask, only a new version is shown."""
+        self.update_action.setEnabled(False)
+
+        def report(has_update, latest):
+            try:
+                self.update_checked.emit(has_update, latest or "", asked)
+            except RuntimeError:
+                pass  # The window was closed
+
+        version.check_for_updates(report)
+
+    def _on_update_checked(self, has_update: bool, latest: str, asked: bool):
+        """Show the result of the check for a new version."""
+        self.update_action.setEnabled(True)
+        if has_update:
+            message = f"You have version {__version__}."
+            command = version.get_upgrade_command()
+            mark = ('backup', 'accent_text')
+            if command:
+                self.toasts.show(
+                    f"OdooBench {latest} is available", f"{message} To upgrade, close OdooBench and run:\n{command}",
+                    "Copy Command", lambda: QApplication.clipboard().setText(command), 'copy', mark,
+                )
+            else:
+                message += f" This copy runs from {version.get_source_directory()}, so pip cannot upgrade it."
+                self.toasts.show(f"OdooBench {latest} is available", message, mark=mark)
+        elif asked and latest:
+            self.toasts.show("OdooBench is up to date", f"You have version {__version__}.")
+        elif asked:
+            QMessageBox.warning(
+                self, "Check for Updates",
+                "The newest version could not be read from pypi.org. Check your internet connection and try again.",
+            )
+
     def _show_sync_dialog(self):
         """Show the order sync dialog."""
-        dialog = SyncDialog(self, self.instance_manager, self.dark_mode)
+        dialog = SyncDialog(self, self.instance_manager)
         dialog.exec()
 
     # =========================================================================
     # Import/Export
     # =========================================================================
 
-    def _export_connections(self):
+    def export_connections(self):
         """Export connections to JSON file."""
         filepath, _ = QFileDialog.getSaveFileName(
             self, "Export Connections",
@@ -1538,14 +1286,17 @@ class MainWindow(QMainWindow):
         )
         if filepath:
             try:
-                data = self.instance_manager.export_connections()
-                with open(filepath, 'w') as f:
-                    json.dump(data, f, indent=2)
-                QMessageBox.information(self, "Export Complete", f"Connections exported to:\n{filepath}")
+                data = self.instance_manager.export_instances()
+                with open(filepath, 'w', encoding='utf-8') as f:
+                    f.write(data)
+                QMessageBox.information(
+                    self, "Export Complete",
+                    f"Connections exported to:\n{filepath}\n\nPasswords are not included."
+                )
             except Exception as e:
                 QMessageBox.critical(self, "Export Failed", str(e))
 
-    def _import_connections(self):
+    def import_connections(self):
         """Import connections from JSON file."""
         filepath, _ = QFileDialog.getOpenFileName(
             self, "Import Connections",
@@ -1554,14 +1305,18 @@ class MainWindow(QMainWindow):
         )
         if filepath:
             try:
-                with open(filepath, 'r') as f:
-                    data = json.load(f)
-                success, errors, messages = self.instance_manager.import_connections(data)
+                with open(filepath, 'r', encoding='utf-8') as f:
+                    data = f.read()
+                success, errors, messages = self.instance_manager.import_instances(data)
                 self._refresh_connection_tree()
-                QMessageBox.information(
-                    self, "Import Complete",
-                    f"Imported: {success}\nErrors: {errors}\n\n" + '\n'.join(messages[:10])
-                )
+                text = f"Imported: {success}\nNot imported: {errors}\n\n" + '\n'.join(messages[:10])
+                if len(messages) > 10:
+                    text += f"\n... and {len(messages) - 10} more"
+                if success:
+                    text += "\n\nPasswords are not included in exports. Edit each connection to add them."
+                    QMessageBox.information(self, "Import Complete", text)
+                else:
+                    QMessageBox.warning(self, "Nothing Imported", text)
             except Exception as e:
                 QMessageBox.critical(self, "Import Failed", str(e))
 
@@ -1588,6 +1343,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue('geometry', self.saveGeometry())
         self.settings.setValue('windowState', self.saveState())
         self.settings.setValue('splitterState', self.splitter.saveState())
+        self.settings.setValue('collapsedGroups', sorted(self.collapsed_groups))
 
         # Save open connections
         open_ids = list(self.open_connections.keys())
@@ -1606,12 +1362,32 @@ class MainWindow(QMainWindow):
                     self._connect_instance(instance)
             except Exception as e:
                 print(f"Failed to restore connection {instance_id}: {e}")
+        self.tab_widget.setCurrentWidget(self.dashboard)
 
     def closeEvent(self, event: QCloseEvent):
         """Handle window close."""
         self._save_state()
         self._save_settings()
+        for conn_info in self.open_connections.values():
+            conn_info['tab'].stop_follow()
         event.accept()
+
+
+def _prepare_windows():
+    """Make Windows show the application's own icon, and no console windows for the tools it runs."""
+    import ctypes
+    import subprocess
+
+    # Otherwise the taskbar shows the icon of Python
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OdooBench.OdooBench")
+
+    popen_init = subprocess.Popen.__init__
+
+    def init_without_window(self, *args, **kwargs):
+        kwargs['creationflags'] = kwargs.get('creationflags', 0) | subprocess.CREATE_NO_WINDOW
+        popen_init(self, *args, **kwargs)
+
+    subprocess.Popen.__init__ = init_without_window
 
 
 def launch():
@@ -1620,8 +1396,14 @@ def launch():
     app = QApplication(sys.argv)
     app.setApplicationName("OdooBench")
     app.setOrganizationName("OdooBench")
+    app.setDesktopFileName("odoobench")  # The launcher, where Linux desktops look up the icon
+    app.setWindowIcon(QIcon(str(RESOURCES / "app-icon.png")))
+    if sys.platform == 'win32':
+        _prepare_windows()
 
     window = MainWindow()
     window.show()
+    if window.check_updates:
+        QTimer.singleShot(1500, window.check_for_updates)
 
     sys.exit(app.exec())

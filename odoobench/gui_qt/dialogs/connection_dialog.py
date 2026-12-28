@@ -1,13 +1,17 @@
 """Connection dialog for adding/editing Odoo connections."""
 
 import os
-import configparser
+import shlex
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
     QLineEdit, QPushButton, QSpinBox, QCheckBox, QComboBox,
-    QFileDialog, QDialogButtonBox, QLabel, QMessageBox, QFrame
+    QFileDialog, QDialogButtonBox, QLabel, QMessageBox, QApplication,
+    QScrollArea, QTabWidget, QWidget
 )
 from PyQt6.QtCore import Qt
+
+from .. import icons
+from ...core.backup_restore import OdooBench
 
 
 class ConnectionDialog(QDialog):
@@ -21,7 +25,6 @@ class ConnectionDialog(QDialog):
         self.result = None
 
         self.setWindowTitle("Edit Connection" if self.is_edit else "New Connection")
-        self.setMinimumWidth(500)
         self.setModal(True)
         self._setup_ui()
 
@@ -29,52 +32,33 @@ class ConnectionDialog(QDialog):
             self._load_instance()
 
     def _setup_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        dialog_layout = QVBoxLayout(self)
 
         # Load from odoo.conf button
         load_btn = QPushButton("Load from odoo.conf")
+        icons.set_icon(load_btn, 'backup')
         load_btn.clicked.connect(self._load_from_conf)
-        layout.addWidget(load_btn)
+        dialog_layout.addWidget(load_btn)
 
-        # Connection Details group
-        details_group = QGroupBox("Connection Details")
-        details_layout = QFormLayout(details_group)
+        self.tabs = QTabWidget()
+        dialog_layout.addWidget(self.tabs)
+        general_layout = QFormLayout(self._add_page("General", 'settings'))
+        database_layout = QFormLayout(self._add_page("Database", 'database'))
+        ssh_page_layout = QVBoxLayout(self._add_page("SSH", 'server'))
 
+        # General page
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("My Odoo Server")
-        details_layout.addRow("Connection Name:", self.name_edit)
+        general_layout.addRow("Connection Name:", self.name_edit)
 
-        self.host_edit = QLineEdit()
-        self.host_edit.setPlaceholderText("localhost")
-        details_layout.addRow("Database Host:", self.host_edit)
+        self.group_edit = QLineEdit()
+        self.group_edit.setPlaceholderText("Production, Development, etc.")
+        general_layout.addRow("Group:", self.group_edit)
 
-        self.port_spin = QSpinBox()
-        self.port_spin.setRange(1, 65535)
-        self.port_spin.setValue(5432)
-        details_layout.addRow("Database Port:", self.port_spin)
-
-        self.database_edit = QLineEdit()
-        self.database_edit.setPlaceholderText("odoo")
-        details_layout.addRow("Database Name:", self.database_edit)
-
-        self.username_edit = QLineEdit()
-        self.username_edit.setPlaceholderText("odoo")
-        details_layout.addRow("Username:", self.username_edit)
-
-        self.password_edit = QLineEdit()
-        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        details_layout.addRow("DB Password:", self.password_edit)
-
-        # Odoo web login (for sync operations)
-        self.odoo_user_edit = QLineEdit()
-        self.odoo_user_edit.setPlaceholderText("admin (for sync)")
-        details_layout.addRow("Odoo User:", self.odoo_user_edit)
-
-        self.odoo_password_edit = QLineEdit()
-        self.odoo_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.odoo_password_edit.setPlaceholderText("Odoo web login password")
-        details_layout.addRow("Odoo Password:", self.odoo_password_edit)
+        self.version_combo = QComboBox()
+        self.version_combo.addItems(["18.0", "17.0", "16.0", "15.0", "14.0", "13.0", "12.0"])
+        self.version_combo.setCurrentText("17.0")
+        general_layout.addRow("Odoo Version:", self.version_combo)
 
         # Filestore path with browse
         filestore_layout = QHBoxLayout()
@@ -82,34 +66,64 @@ class ConnectionDialog(QDialog):
         self.filestore_edit.setPlaceholderText("/var/lib/odoo or ~/.local/share/Odoo")
         filestore_layout.addWidget(self.filestore_edit)
         self.filestore_browse_btn = QPushButton("Browse...")
+        icons.set_icon(self.filestore_browse_btn, 'folder')
         self.filestore_browse_btn.clicked.connect(self._browse_filestore)
         filestore_layout.addWidget(self.filestore_browse_btn)
-        details_layout.addRow("Filestore Path:", filestore_layout)
+        general_layout.addRow("Filestore Path:", filestore_layout)
 
         # Log path
         self.log_path_edit = QLineEdit()
         self.log_path_edit.setPlaceholderText("/var/log/odoo/odoo-server.log")
-        details_layout.addRow("Log Path:", self.log_path_edit)
+        general_layout.addRow("Log Path:", self.log_path_edit)
 
-        self.version_combo = QComboBox()
-        self.version_combo.addItems(["18.0", "17.0", "16.0", "15.0", "14.0", "13.0", "12.0"])
-        self.version_combo.setCurrentText("17.0")
-        details_layout.addRow("Odoo Version:", self.version_combo)
+        # Odoo web login (for sync operations)
+        self.odoo_user_edit = QLineEdit()
+        self.odoo_user_edit.setPlaceholderText("admin (for sync)")
+        general_layout.addRow("Odoo User:", self.odoo_user_edit)
+
+        self.odoo_password_edit = QLineEdit()
+        self.odoo_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.odoo_password_edit.setPlaceholderText("Odoo web login password")
+        general_layout.addRow("Odoo Password:", self.odoo_password_edit)
+
+        self.notes_edit = QLineEdit()
+        self.notes_edit.setPlaceholderText("Optional notes...")
+        general_layout.addRow("Notes:", self.notes_edit)
 
         self.is_local_check = QCheckBox("Local Development Connection")
-        details_layout.addRow("", self.is_local_check)
+        general_layout.addRow("", self.is_local_check)
 
         self.allow_restore_check = QCheckBox("Allow Restore Operations")
         self.allow_restore_check.setToolTip("Be careful with production databases!")
-        details_layout.addRow("", self.allow_restore_check)
+        general_layout.addRow("", self.allow_restore_check)
 
         self.allow_sync_check = QCheckBox("Allow Sync Operations (Target)")
         self.allow_sync_check.setToolTip("Allow this connection to be a sync target. Use for dev/test databases only!")
-        details_layout.addRow("", self.allow_sync_check)
+        general_layout.addRow("", self.allow_sync_check)
 
-        layout.addWidget(details_group)
+        # Database page
+        self.host_edit = QLineEdit()
+        self.host_edit.setPlaceholderText("localhost")
+        database_layout.addRow("Database Host:", self.host_edit)
 
-        # SSH group
+        self.port_spin = QSpinBox()
+        self.port_spin.setRange(1, 65535)
+        self.port_spin.setValue(5432)
+        database_layout.addRow("Database Port:", self.port_spin)
+
+        self.database_edit = QLineEdit()
+        self.database_edit.setPlaceholderText("odoo")
+        database_layout.addRow("Database Name:", self.database_edit)
+
+        self.username_edit = QLineEdit()
+        self.username_edit.setPlaceholderText("odoo")
+        database_layout.addRow("Username:", self.username_edit)
+
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        database_layout.addRow("Password:", self.password_edit)
+
+        # SSH page
         ssh_group = QGroupBox("Remote Server Access (SSH)")
         ssh_layout = QFormLayout(ssh_group)
 
@@ -145,12 +159,13 @@ class ConnectionDialog(QDialog):
         self.ssh_key_edit.setEnabled(False)
         ssh_key_layout.addWidget(self.ssh_key_edit)
         self.ssh_key_browse_btn = QPushButton("Browse...")
+        icons.set_icon(self.ssh_key_browse_btn, 'folder')
         self.ssh_key_browse_btn.clicked.connect(self._browse_ssh_key)
         self.ssh_key_browse_btn.setEnabled(False)
         ssh_key_layout.addWidget(self.ssh_key_browse_btn)
         ssh_layout.addRow("SSH Key:", ssh_key_layout)
 
-        layout.addWidget(ssh_group)
+        ssh_page_layout.addWidget(ssh_group)
 
         # PostgreSQL Server SSH group (for running pg_dump on PG server)
         pg_ssh_group = QGroupBox("PostgreSQL Server SSH (Optional)")
@@ -180,30 +195,25 @@ class ConnectionDialog(QDialog):
         self.pg_ssh_key_edit.setPlaceholderText("~/.ssh/id_rsa")
         pg_ssh_key_layout.addWidget(self.pg_ssh_key_edit)
         pg_ssh_key_browse_btn = QPushButton("Browse...")
+        icons.set_icon(pg_ssh_key_browse_btn, 'folder')
         pg_ssh_key_browse_btn.clicked.connect(self._browse_pg_ssh_key)
         pg_ssh_key_layout.addWidget(pg_ssh_key_browse_btn)
         pg_ssh_layout.addRow("PG SSH Key:", pg_ssh_key_layout)
 
-        layout.addWidget(pg_ssh_group)
-
-        # Group/Notes group
-        meta_group = QGroupBox("Organization")
-        meta_layout = QFormLayout(meta_group)
-
-        self.group_edit = QLineEdit()
-        self.group_edit.setPlaceholderText("Production, Development, etc.")
-        meta_layout.addRow("Group:", self.group_edit)
-
-        self.notes_edit = QLineEdit()
-        self.notes_edit.setPlaceholderText("Optional notes...")
-        meta_layout.addRow("Notes:", self.notes_edit)
-
-        layout.addWidget(meta_group)
+        ssh_page_layout.addWidget(pg_ssh_group)
+        ssh_page_layout.addStretch()
 
         # Dialog buttons
         button_layout = QHBoxLayout()
 
+        test_ssh_btn = QPushButton("Test SSH")
+        icons.set_icon(test_ssh_btn, 'server')
+        test_ssh_btn.setToolTip("Test the SSH logins only")
+        test_ssh_btn.clicked.connect(self._test_ssh)
+        button_layout.addWidget(test_ssh_btn)
+
         test_btn = QPushButton("Test Connection")
+        icons.set_icon(test_btn, 'test')
         test_btn.clicked.connect(self._test_connection)
         button_layout.addWidget(test_btn)
 
@@ -212,11 +222,39 @@ class ConnectionDialog(QDialog):
         button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
+        icons.set_dialog_icons(button_box)
         button_box.accepted.connect(self._save)
         button_box.rejected.connect(self.reject)
         button_layout.addWidget(button_box)
 
-        layout.addLayout(button_layout)
+        dialog_layout.addLayout(button_layout)
+
+        # As tall as the tallest page needs, if the screen has room for that
+        for widget in self.findChildren(QWidget):
+            widget.ensurePolished()
+        areas = [self.tabs.widget(index) for index in range(self.tabs.count())]
+        around_pages = self.sizeHint().height() - max(area.sizeHint().height() for area in areas)
+        height = around_pages + max(area.widget().sizeHint().height() for area in areas)
+        self.setMinimumWidth(max(560, max(area.widget().minimumSizeHint().width() for area in areas) + 50))
+        self.resize(640, min(height, int(self.screen().availableGeometry().height() * 0.9)))
+
+    def _add_page(self, title: str, icon_name: str) -> QWidget:
+        """Add a tab, which scrolls if the window is too short, and return its page."""
+        page = QWidget()
+        page.setObjectName("page")
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(page)
+        self.tabs.addTab(area, icons.icon(icon_name), title)
+        return page
+
+    def _show_field(self, field: QWidget):
+        """Switch to the tab with a field and put the cursor there."""
+        for index in range(self.tabs.count()):
+            if self.tabs.widget(index).isAncestorOf(field):
+                self.tabs.setCurrentIndex(index)
+        field.setFocus()
 
     def _toggle_ssh(self, enabled: bool):
         """Enable/disable SSH fields."""
@@ -276,9 +314,7 @@ class ConnectionDialog(QDialog):
             return
 
         try:
-            config = configparser.ConfigParser()
-            config.read(filepath)
-            self._apply_conf_options(config)
+            self._apply_conf(OdooBench.parse_odoo_conf(filepath))
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load configuration: {e}")
 
@@ -290,6 +326,7 @@ class ConnectionDialog(QDialog):
         ssh_host = self.ssh_host_edit.text().strip()
         ssh_user = self.ssh_username_edit.text().strip()
         if not ssh_host or not ssh_user:
+            self._show_field(self.ssh_username_edit if ssh_host else self.ssh_host_edit)
             QMessageBox.warning(self, "SSH Required",
                 "Please fill in SSH Host and Username first")
             return
@@ -305,7 +342,6 @@ class ConnectionDialog(QDialog):
 
         try:
             import paramiko
-            import io
 
             # Connect via SSH
             ssh = paramiko.SSHClient()
@@ -328,46 +364,43 @@ class ConnectionDialog(QDialog):
             ssh.connect(**connect_kwargs)
 
             # Read the remote file
-            stdin, stdout, stderr = ssh.exec_command(f"cat '{remote_path}'")
+            stdin, stdout, stderr = ssh.exec_command(f"cat {shlex.quote(remote_path)}")
             content = stdout.read().decode('utf-8')
             error = stderr.read().decode('utf-8')
+            home = ssh.exec_command('echo "$HOME"')[1].read().decode('utf-8').strip()
             ssh.close()
 
             if not content and error:
                 raise Exception(error)
 
-            # Parse the config
-            config = configparser.ConfigParser()
-            config.read_string(content)
-            self._apply_conf_options(config)
+            self._apply_conf(OdooBench.parse_odoo_conf_text(content, home))
 
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load remote configuration: {e}")
 
-    def _apply_conf_options(self, config):
-        """Apply parsed config options to form fields."""
-        if 'options' not in config:
-            QMessageBox.warning(self, "Invalid File", "No 'options' section found in config file")
-            return
+    def _apply_conf(self, conf: dict):
+        """Fill in the form from parsed odoo.conf settings."""
+        self.host_edit.setText(conf['host'])
+        self.port_spin.setValue(conf['port'])
+        self.username_edit.setText(conf['username'])
+        self.filestore_edit.setText(conf['filestore_path'])
+        # Keep what is already filled in if odoo.conf does not set these
+        for edit, value in (
+            (self.database_edit, conf['database']),
+            (self.password_edit, conf['password']),
+            (self.log_path_edit, conf['log_path']),
+        ):
+            if value:
+                edit.setText(value)
 
-        options = config['options']
-
-        if 'db_host' in options:
-            self.host_edit.setText(options['db_host'])
-        if 'db_port' in options:
-            self.port_spin.setValue(int(options['db_port']))
-        if 'db_name' in options:
-            self.database_edit.setText(options['db_name'])
-        if 'db_user' in options:
-            self.username_edit.setText(options['db_user'])
-        if 'db_password' in options:
-            self.password_edit.setText(options['db_password'])
-        if 'data_dir' in options:
-            self.filestore_edit.setText(options['data_dir'])
-        if 'logfile' in options:
-            self.log_path_edit.setText(options['logfile'])
-
-        QMessageBox.information(self, "Success", "Configuration loaded from odoo.conf")
+        message = "Configuration loaded from odoo.conf"
+        if conf['default_filestore']:
+            message += (
+                "\n\ndata_dir is not set in this file, so the filestore path was set to "
+                f"Odoo's default for this user:\n{conf['filestore_path']}\n\n"
+                "Change it if Odoo runs as another user."
+            )
+        QMessageBox.information(self, "Success", message)
 
     def _load_instance(self):
         """Load existing instance data into form."""
@@ -384,7 +417,11 @@ class ConnectionDialog(QDialog):
         self.odoo_password_edit.setText(self.instance.get('odoo_password') or '')
         self.filestore_edit.setText(self.instance.get('filestore_path') or '')
         self.log_path_edit.setText(self.instance.get('log_path') or '')
-        self.version_combo.setCurrentText(self.instance.get('odoo_version') or '17.0')
+        version = self.instance.get('odoo_version')
+        if version and self.version_combo.findText(version) < 0:
+            self.version_combo.addItem(version)
+        # Left blank if unknown, so that saving does not record a wrong version
+        self.version_combo.setCurrentIndex(self.version_combo.findText(version) if version else -1)
         self.is_local_check.setChecked(bool(self.instance.get('is_local')))
         self.allow_restore_check.setChecked(bool(self.instance.get('allow_restore')))
         self.allow_sync_check.setChecked(bool(self.instance.get('allow_sync')))
@@ -408,55 +445,104 @@ class ConnectionDialog(QDialog):
         self.pg_ssh_key_edit.setText(self.instance.get('pg_ssh_key_path') or '')
 
     def _test_connection(self):
-        """Test the database connection."""
-        from ...core.backup_restore import OdooBench
-
+        """Test the database connection and filestore, over SSH if enabled."""
         config = self._get_config()
-        if not config:
+        # Same rule as backup and restore: local connections never use SSH
+        if config['ssh_username'] and not config['is_local']:
+            config['use_ssh'] = True
+            config['ssh_connection'] = self._ssh_settings(config)
+        if config['is_local']:
+            config['pg_ssh_host'] = ''
+        self._run_test("Connection Test", lambda bench: bench.test_connection(config))
+
+    def _test_ssh(self):
+        """Test the SSH logins."""
+        config = self._get_config()
+        logins = []
+        if self.use_ssh_check.isChecked():
+            logins.append(("Odoo server", self._ssh_settings(config), self.ssh_host_edit, self.ssh_username_edit))
+        if config['pg_ssh_host']:
+            logins.append((
+                "PostgreSQL server", self._ssh_settings(config, 'pg_ssh_'),
+                self.pg_ssh_host_edit, self.pg_ssh_username_edit,
+            ))
+
+        if not logins:
+            QMessageBox.warning(self, "SSH Test", "No SSH server is set up for this connection")
             return
+        for label, ssh, host_edit, username_edit in logins:
+            if not ssh['host'] or not ssh['username']:
+                self._show_field(username_edit if ssh['host'] else host_edit)
+                QMessageBox.warning(self, "SSH Test", f"{label}: SSH host and username are required")
+                return
 
+        def test(bench):
+            results = [(label, *bench.test_ssh_connection(ssh)) for label, ssh, *_ in logins]
+            return (
+                all(success for _, success, _ in results),
+                "\n".join(f"{label}: {message}" for label, _, message in results),
+            )
+
+        self._run_test("SSH Test", test)
+
+    @staticmethod
+    def _ssh_settings(config, prefix='ssh_') -> dict:
+        """Get SSH login details from the form values."""
+        return {
+            'host': config['host' if prefix == 'ssh_' else 'pg_ssh_host'],
+            'port': config[prefix + 'port'],
+            'username': config[prefix + 'username'],
+            'password': config[prefix + 'password'],
+            'key_path': config[prefix + 'key_path'],
+        }
+
+    def _run_test(self, title, test):
+        """Run test(bench), which returns (success, message), and show the result."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        bench = OdooBench(conn_manager=self.instance_manager)
         try:
-            bench = OdooBench(conn_manager=self.instance_manager)
-            success, message = bench.test_connection(config)
-
-            if success:
-                QMessageBox.information(self, "Connection Test", message)
-            else:
-                QMessageBox.warning(self, "Connection Test", message)
-
+            success, message = test(bench)
         except Exception as e:
-            QMessageBox.critical(self, "Connection Error", str(e))
+            success, message = False, str(e)
+        finally:
+            bench.cleanup()
+            QApplication.restoreOverrideCursor()
+
+        if success:
+            QMessageBox.information(self, title, message)
+        else:
+            QMessageBox.warning(self, title, message)
 
     def _validate(self) -> bool:
         """Validate form fields."""
         if not self.name_edit.text().strip():
+            self._show_field(self.name_edit)
             QMessageBox.warning(self, "Validation Error", "Connection name is required")
-            self.name_edit.setFocus()
             return False
 
         if not self.host_edit.text().strip():
+            self._show_field(self.host_edit)
             QMessageBox.warning(self, "Validation Error", "Database host is required")
-            self.host_edit.setFocus()
             return False
 
         if not self.database_edit.text().strip():
+            self._show_field(self.database_edit)
             QMessageBox.warning(self, "Validation Error", "Database name is required")
-            self.database_edit.setFocus()
             return False
 
         if not self.username_edit.text().strip():
-            QMessageBox.warning(self, "Validation Error", "Username is required")
-            self.username_edit.setFocus()
+            self._show_field(self.username_edit)
+            QMessageBox.warning(self, "Validation Error", "Database username is required")
             return False
 
         if self.use_ssh_check.isChecked():
             if not self.ssh_host_edit.text().strip():
+                self._show_field(self.ssh_host_edit)
                 QMessageBox.warning(self, "Validation Error", "SSH host is required when SSH is enabled")
-                self.ssh_host_edit.setFocus()
                 return False
             if not self.ssh_username_edit.text().strip():
+                self._show_field(self.ssh_username_edit)
                 QMessageBox.warning(self, "Validation Error", "SSH username is required when SSH is enabled")
-                self.ssh_username_edit.setFocus()
                 return False
 
         return True

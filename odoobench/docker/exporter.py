@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from datetime import datetime
 
-from ..core.backup_restore import OdooBench
+from ..core.backup_restore import OdooBench, OperationCancelled
 from .neutralize_sql import get_neutralize_sql
 from .templates import (
     DOCKER_COMPOSE_TEMPLATE,
@@ -40,10 +40,19 @@ class DockerExporter:
             conn_manager=conn_manager,
         )
 
-    def __del__(self):
-        """Cleanup temp directory"""
+    def cancel(self):
+        """Ask the running export to stop. Safe to call from any thread."""
+        self.backup_tool.cancel()
+
+    def cleanup(self):
+        """Delete temporary files, which can include a full database dump"""
         if hasattr(self, "temp_dir") and os.path.exists(self.temp_dir):
             shutil.rmtree(self.temp_dir, ignore_errors=True)
+        if hasattr(self, "backup_tool"):
+            self.backup_tool.cleanup()
+
+    def __del__(self):
+        self.cleanup()
 
     def log(self, message, level="info"):
         """Log message with callback support"""
@@ -175,6 +184,11 @@ class DockerExporter:
             self.log("    -u module_name      Upgrade a specific module")
             return output_path
 
+        except OperationCancelled:
+            self.log("Docker export cancelled", "warning")
+            self.update_progress(0, "Docker export cancelled")
+            raise OperationCancelled("Docker export cancelled. No export file was created.") from None
+
         except Exception as e:
             self.log(f"Error during Docker export: {e}", "error")
             raise
@@ -188,7 +202,7 @@ class DockerExporter:
     def _compress_database(self, dump_file):
         """Compress the SQL dump to .sql.gz and place in staging/init/"""
         output = os.path.join(self.staging_dir, "init", "database.sql.gz")
-        with open(dump_file, "rb") as f_in:
+        with self.backup_tool.open_cancellable(dump_file, "rb") as f_in:
             with gzip.open(output, "wb", compresslevel=6) as f_out:
                 shutil.copyfileobj(f_in, f_out)
         self.log("Database dump compressed")
@@ -220,6 +234,10 @@ class DockerExporter:
         dest_base = os.path.join(self.staging_dir, "qlf")
         git_clone_subdir = profile.get("git_clone_subdir", "")
 
+        def copy_file(src, dst):
+            self.backup_tool.check_cancelled()
+            return shutil.copy2(src, dst)
+
         copied = []
         for subdir in subdirs:
             if git_clone_subdir and subdir == git_clone_subdir:
@@ -229,7 +247,7 @@ class DockerExporter:
             dst = os.path.join(dest_base, subdir)
             if os.path.exists(src):
                 self.log(f"Copying {src}...")
-                shutil.copytree(src, dst, symlinks=True)
+                shutil.copytree(src, dst, symlinks=True, copy_function=copy_file)
                 copied.append(subdir)
             else:
                 self.log(f"Warning: Source directory not found: {src}", "warning")
@@ -239,6 +257,7 @@ class DockerExporter:
     def _download_remote_source_tree(self, source_config, profile, subdirs):
         """Download source directories from remote server via SSH"""
         ssh = self._get_ssh_client(source_config)
+        remote_temp = f"/tmp/qlf_source_{self.timestamp}.tar.gz"
 
         try:
             source_base = profile.get("source_base_dir", "")
@@ -247,36 +266,32 @@ class DockerExporter:
             if git_clone_subdir:
                 self.log(f"Skipping {git_clone_subdir} (will be git cloned at runtime)")
             subdirs_str = " ".join(copy_subdirs)
-            remote_temp = f"/tmp/qlf_source_{self.timestamp}.tar.gz"
 
             self.log(f"Creating remote archive of {source_base}/({subdirs_str})...")
 
             tar_cmd = (
                 f"cd '{source_base}' && tar -czf '{remote_temp}' {subdirs_str}"
             )
-            stdin, stdout, stderr = ssh.exec_command(tar_cmd)
-            exit_status = stdout.channel.recv_exit_status()
-            if exit_status != 0:
-                err = stderr.read().decode()
-                raise RuntimeError(
-                    f"Failed to create remote source archive: {err}"
-                )
+            self.backup_tool._run_remote(
+                ssh, tar_cmd, "Failed to create remote source archive", cancellable=True
+            )
 
             local_archive = os.path.join(self.temp_dir, "qlf_source.tar.gz")
             self.log("Downloading source tree...")
             sftp = ssh.open_sftp()
-            sftp.get(remote_temp, local_archive)
+            sftp.get(remote_temp, local_archive, callback=self.backup_tool.sftp_callback)
             sftp.close()
 
             self.log("Extracting source tree...")
-            with tarfile.open(local_archive, "r:gz") as tar:
+            with self.backup_tool.open_cancellable(local_archive, "rb") as f, tarfile.open(
+                fileobj=f, mode="r:gz"
+            ) as tar:
                 tar.extractall(path=os.path.join(self.staging_dir, "qlf"))
 
-            ssh.exec_command(f"rm -f '{remote_temp}'")
             self.log(f"Source tree downloaded: {subdirs_str}")
 
         finally:
-            ssh.close()
+            self.backup_tool._discard_remote(ssh, remote_temp)
 
     def _download_requirements(self, source_config, profile):
         """Capture pip freeze from venv (local or remote)"""
@@ -387,25 +402,34 @@ class DockerExporter:
 
         try:
             sftp = ssh.open_sftp()
+            home = sftp.normalize(".")
+
+            def exists(path):
+                try:
+                    sftp.stat(path)
+                    return True
+                except FileNotFoundError:
+                    return False
 
             for filename in extra_files:
                 if os.path.isabs(filename):
                     remote_path = filename
                 else:
+                    # Try relative to source base dir first, then home
                     remote_path = os.path.join(source_base, filename)
+                    if not exists(remote_path):
+                        remote_path = os.path.join(home, filename)
 
                 local_path = os.path.join(
                     self.staging_dir, os.path.basename(filename)
                 )
 
-                try:
+                # Checked first, because a failed download leaves an empty file behind
+                if exists(remote_path):
                     self.log(f"Downloading {remote_path}...")
-                    sftp.get(remote_path, local_path)
-                except FileNotFoundError:
-                    self.log(
-                        f"Warning: Extra file not found: {remote_path}",
-                        "warning",
-                    )
+                    sftp.get(remote_path, local_path, callback=self.backup_tool.sftp_callback)
+                else:
+                    self.log(f"Warning: Extra file not found: {filename}", "warning")
 
             sftp.close()
         finally:
@@ -592,17 +616,24 @@ class DockerExporter:
 
         self.log(f"Creating archive: {filename}...")
 
-        with tarfile.open(output_path, "w:gz") as tar:
-            for item in os.listdir(self.staging_dir):
-                item_path = os.path.join(self.staging_dir, item)
-                # Set execute permission on shell scripts
-                if item.endswith(".sh"):
-                    info = tar.gettarinfo(item_path, arcname=item)
-                    info.mode = 0o755
-                    with open(item_path, "rb") as f:
-                        tar.addfile(info, f)
-                else:
-                    tar.add(item_path, arcname=item)
+        try:
+            with self.backup_tool.open_cancellable(output_path, "wb") as out:
+                with tarfile.open(fileobj=out, mode="w:gz") as tar:
+                    for item in os.listdir(self.staging_dir):
+                        item_path = os.path.join(self.staging_dir, item)
+                        # Set execute permission on shell scripts
+                        if item.endswith(".sh"):
+                            info = tar.gettarinfo(item_path, arcname=item)
+                            info.mode = 0o755
+                            with open(item_path, "rb") as f:
+                                tar.addfile(info, f)
+                        else:
+                            tar.add(item_path, arcname=item)
+        except Exception:
+            # Do not leave a partial file that looks like a usable export
+            if os.path.exists(output_path):
+                os.remove(output_path)
+            raise
 
         archive_size_mb = os.path.getsize(output_path) / (1024 * 1024)
         self.log(f"Archive created: {archive_size_mb:.1f} MB")

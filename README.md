@@ -27,6 +27,20 @@ A comprehensive backup and restore utility for Odoo instances with smart GUI/CLI
 pip install odoobench
 ```
 
+### Launcher
+
+To start OdooBench from the applications menu (Linux) or the Start Menu (Windows), use
+**Create Launcher** in the settings, or run:
+
+```bash
+odoobench --create-launcher
+```
+
+### Upgrading
+
+OdooBench looks for a new version on PyPI when it starts, and shows the command to upgrade.
+You can turn this off in the settings.
+
 ### From Source
 
 ```bash
@@ -46,7 +60,7 @@ pip install -r requirements-dev.txt
 - Python 3.8 or higher
 - PostgreSQL client tools (`pg_dump`, `pg_restore`, `psql`)
 - tar command-line utility
-- tkinter (for GUI mode) - usually included with Python
+- PyQt6 (for GUI mode) - installed automatically
 
 ### Installing PostgreSQL Client Tools
 
@@ -89,7 +103,7 @@ odoobench --cli --help
 The GUI automatically launches when:
 - You run `odoobench` without arguments
 - A display is available (not SSH/Docker)
-- tkinter is installed
+- PyQt6 is installed
 
 The GUI provides:
 - Visual connection management
@@ -126,7 +140,23 @@ odoobench --cli connections save \
   --database devdb \
   --filestore /var/lib/odoo \
   --allow-restore
+
+# Remote server over SSH. Backups and restores run on the server,
+# so --host is the database host as seen from there.
+# If the server has no psql or pg_dump, the tools on this computer are used
+# instead, if --host is the same database server when seen from here.
+odoobench --cli connections save \
+  --name uat \
+  --host localhost \
+  --user odoo \
+  --database uatdb \
+  --filestore /var/lib/odoo \
+  --ssh-host uat.example.com \
+  --ssh-user ubuntu \
+  --ssh-key ~/.ssh/id_ed25519
 ```
+
+The CLI and the GUI use the same saved connections.
 
 ### Use Connection Profiles
 
@@ -141,10 +171,14 @@ odoobench --cli restore --connection dev --file backup.tar.gz --name test_db
 odoobench --cli restore --connection dev --file backup.tar.gz --name test_db --neutralize
 ```
 
-### List Connections
+In a terminal, restore asks before it overwrites the database. Use `--yes` to skip the question.
+Scripts and cron jobs are not asked.
+
+### List and Test Connections
 
 ```bash
 odoobench --cli connections list
+odoobench --cli connections test uat
 ```
 
 ## Manual Operations (Without Profiles)
@@ -199,7 +233,10 @@ When using the `--neutralize` flag during restore, the following safety measures
 
 - All outgoing mail servers are disabled
 - All scheduled actions (crons) are disabled
-- Payment acquirers are disabled
+- Payment providers are disabled
+- Shipping carriers that connect to an outside service (UPS, FedEx, etc.) are disabled
+- Outgoing webhooks are disabled
+- API keys are removed: keys users created in Odoo, and keys, tokens and passwords for outside services
 - Email queue is cleared
 - Company names are prefixed with [TEST]
 - Base URL configuration is unfrozen
@@ -296,8 +333,11 @@ If you were using `odoo-backup-manager`, OdooBench will automatically migrate yo
 # Check if display is available
 echo $DISPLAY
 
-# Install tkinter if missing
-sudo apt-get install python3-tk
+# Install PyQt6 if missing
+pip install PyQt6
+
+# Install the system library Qt needs on Ubuntu/Debian, if missing
+sudo apt-get install libxcb-cursor0
 
 # Force CLI mode as fallback
 odoobench --cli [command]

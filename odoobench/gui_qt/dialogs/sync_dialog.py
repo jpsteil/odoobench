@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QObject
 
+from .. import icons
 from ..widgets.progress_widget import ProgressWidget
 
 
@@ -23,16 +24,15 @@ class SyncSignals(QObject):
 class SyncDialog(QDialog):
     """Dialog for configuring and running order sync."""
 
-    def __init__(self, parent=None, instance_manager=None, dark_mode=False):
+    def __init__(self, parent=None, instance_manager=None):
         super().__init__(parent)
         self.instance_manager = instance_manager
-        self.dark_mode = dark_mode
         self.sync_engine = None
         self.sync_thread = None
         self._is_syncing = False
 
         self.setWindowTitle("Order Sync")
-        self.setMinimumSize(700, 600)
+        self.setMinimumWidth(700)
         self.setModal(False)  # Allow interaction with main window
 
         self._setup_ui()
@@ -48,10 +48,7 @@ class SyncDialog(QDialog):
             "Only connections with 'Allow Sync' enabled can be targets."
         )
         warning.setWordWrap(True)
-        warning.setStyleSheet(
-            "background-color: #ff6b6b; color: white; padding: 10px; "
-            "border-radius: 5px; font-weight: bold;"
-        )
+        warning.setProperty('kind', 'warning-banner')
         layout.addWidget(warning)
 
         # Connection selection
@@ -64,6 +61,7 @@ class SyncDialog(QDialog):
         self.source_combo.setMinimumWidth(300)
         source_layout.addWidget(self.source_combo)
         self.source_test_btn = QPushButton("Test")
+        icons.set_icon(self.source_test_btn, 'test')
         self.source_test_btn.clicked.connect(lambda: self._test_connection('source'))
         source_layout.addWidget(self.source_test_btn)
         conn_layout.addRow("Source (Production):", source_layout)
@@ -74,12 +72,15 @@ class SyncDialog(QDialog):
         self.target_combo.setMinimumWidth(300)
         target_layout.addWidget(self.target_combo)
         self.target_test_btn = QPushButton("Test")
+        icons.set_icon(self.target_test_btn, 'test')
         self.target_test_btn.clicked.connect(lambda: self._test_connection('target'))
         target_layout.addWidget(self.target_test_btn)
         conn_layout.addRow("Target (Replica):", target_layout)
 
         # Connection status
         self.conn_status = QLabel("")
+        self.conn_status.setProperty('kind', 'error')
+        self.conn_status.setWordWrap(True)
         conn_layout.addRow("", self.conn_status)
 
         layout.addWidget(conn_group)
@@ -119,22 +120,21 @@ class SyncDialog(QDialog):
         button_layout = QHBoxLayout()
 
         self.start_btn = QPushButton("Start Sync")
-        self.start_btn.setStyleSheet(
-            "font-weight: bold; padding: 10px; "
-            "background-color: #4CAF50; color: white;"
-        )
+        self.start_btn.setProperty('kind', 'primary')
+        icons.set_icon(self.start_btn, 'sync')
         self.start_btn.clicked.connect(self._start_sync)
         button_layout.addWidget(self.start_btn)
 
         self.stop_btn = QPushButton("Stop")
+        icons.set_icon(self.stop_btn, 'stop')
         self.stop_btn.setEnabled(False)
-        self.stop_btn.setStyleSheet("padding: 10px;")
         self.stop_btn.clicked.connect(self._stop_sync)
         button_layout.addWidget(self.stop_btn)
 
         button_layout.addStretch()
 
         self.refresh_btn = QPushButton("Refresh Stats")
+        icons.set_icon(self.refresh_btn, 'refresh')
         self.refresh_btn.clicked.connect(self._refresh_stats)
         button_layout.addWidget(self.refresh_btn)
 
@@ -142,13 +142,13 @@ class SyncDialog(QDialog):
 
         # Progress widget
         self.progress = ProgressWidget(show_cancel=False)
-        self.progress.set_dark_mode(self.dark_mode)
         layout.addWidget(self.progress)
 
         # Close button
         close_layout = QHBoxLayout()
         close_layout.addStretch()
         close_btn = QPushButton("Close")
+        icons.set_icon(close_btn, 'close')
         close_btn.clicked.connect(self.close)
         close_layout.addWidget(close_btn)
         layout.addLayout(close_layout)
@@ -181,7 +181,6 @@ class SyncDialog(QDialog):
                 "No connections have 'Allow Sync' enabled. "
                 "Edit a connection to enable it."
             )
-            self.conn_status.setStyleSheet("color: red;")
         else:
             self.start_btn.setEnabled(True)
             self.conn_status.setText("")

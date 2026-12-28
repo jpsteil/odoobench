@@ -49,11 +49,48 @@ BEGIN
     END IF;
 END $$;
 
--- Disable all payment acquirers if module is installed
+-- Disable all payment providers if module is installed
+-- (the table was called payment_acquirer before Odoo 16, and Odoo 20
+-- replaced its state with an is_live switch)
 DO $$
 BEGIN
+    IF EXISTS (
+        SELECT FROM information_schema.columns
+        WHERE table_name = 'payment_provider' AND column_name = 'state'
+    ) THEN
+        UPDATE payment_provider SET state = 'disabled' WHERE state != 'disabled';
+    END IF;
+    IF EXISTS (
+        SELECT FROM information_schema.columns
+        WHERE table_name = 'payment_provider' AND column_name = 'is_live'
+    ) THEN
+        UPDATE payment_provider SET is_live = false;
+    END IF;
     IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'payment_acquirer') THEN
         UPDATE payment_acquirer SET state = 'disabled' WHERE state != 'disabled';
+    END IF;
+END $$;
+
+-- Disable shipping carriers that connect to an outside service (UPS, FedEx...),
+-- and switch them to their test environment in case one is enabled again
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'delivery_carrier') THEN
+        UPDATE delivery_carrier SET prod_environment = false;
+        UPDATE delivery_carrier SET active = false
+        WHERE delivery_type NOT IN ('fixed', 'base_on_rule');
+    END IF;
+END $$;
+
+-- Disable outgoing webhooks (Odoo 17 and later)
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT FROM information_schema.columns
+        WHERE table_name = 'ir_act_server' AND column_name = 'webhook_url'
+    ) THEN
+        UPDATE ir_act_server SET webhook_url = 'neutralization - disable webhook'
+        WHERE state = 'webhook';
     END IF;
 END $$;
 
@@ -98,6 +135,82 @@ VALUES (
 """
 
 
+# Shared by database restores and Docker exports.
+#
+# Keys are found by column name, so modules that Odoo's own neutralize scripts
+# miss, including custom ones, are covered too. Tables that hold connections to
+# outside services are matched broadly. All other tables are matched narrowly,
+# because names like access_token are also used for portal links and documents.
+REMOVE_API_KEYS_SQL = """
+-- Remove the API keys users created to sign in to Odoo
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'res_users_apikeys') THEN
+        DELETE FROM res_users_apikeys;
+    END IF;
+END $$;
+
+-- Remove API keys, tokens and passwords for outside services
+DO $$
+DECLARE
+    col record;
+BEGIN
+    FOR col IN
+        SELECT c.table_schema, c.table_name, c.column_name, c.is_nullable
+        FROM information_schema.columns c
+        JOIN information_schema.tables t
+          ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+        WHERE c.table_schema = current_schema()
+          AND t.table_type = 'BASE TABLE'
+          AND c.data_type IN ('character varying', 'text', 'bytea')
+          AND (
+              c.column_name ~* 'api_?(key|secret|token)|client_secret|secret_key'
+              OR (
+                  c.table_name IN (
+                      'account_edi_proxy_client_user', 'account_online_link', 'amazon_account',
+                      'delivery_carrier', 'fetchmail_server', 'google_calendar_credentials',
+                      'iap_account', 'ir_mail_server', 'mail_ice_server',
+                      'microsoft_calendar_credentials', 'payment_acquirer', 'payment_provider',
+                      'pos_mercury_configuration', 'pos_payment_method', 'pricer_store',
+                      'res_company', 'res_users', 'res_users_settings', 'shopee_account',
+                      'shopee_shop', 'social_account', 'social_post_template', 'website',
+                      'whatsapp_account'
+                  )
+                  AND c.column_name ~* '(^|_)(key|key_id|secret|r?token|salt|pwd|passwd|password|passphrase|credential|access_code|app_code|sha_request|sha_response|shakey_in|shakey_out)$'
+              )
+          )
+          -- Logins and settings of Odoo itself, not keys for outside services
+          AND (c.table_name, c.column_name) NOT IN (
+              ('res_users', 'password'),
+              ('res_users', 'totp_secret'),
+              ('res_users_settings', 'push_to_talk_key'),
+              ('res_company', 'attendance_kiosk_key')
+          )
+    LOOP
+        EXECUTE format(
+            'UPDATE %I.%I SET %I = %s WHERE %I IS NOT NULL',
+            col.table_schema, col.table_name, col.column_name,
+            CASE WHEN col.is_nullable = 'YES' THEN 'NULL' ELSE quote_literal('') END,
+            col.column_name
+        );
+    END LOOP;
+END $$;
+
+-- Remove keys stored as files on the same kind of records
+DELETE FROM ir_attachment
+WHERE res_model IN ('res.company', 'payment.provider', 'payment.acquirer', 'delivery.carrier', 'ir.mail_server')
+  AND res_field ~* '(^|_)(key|secret|token)$';
+
+-- Remove API keys from the system parameters. database.secret is Odoo's own
+-- and must stay, or Odoo cannot sign its sessions and links.
+DELETE FROM ir_config_parameter
+WHERE (key ~* '(^|[._])(key|secret|token|password|passwd)$|api_?key$'
+       OR key IN ('web_map.token_map_box', 'cloud_storage_google_account_info',
+                  'ebay_prod_cert_id', 'ebay_sandbox_cert_id'))
+  AND key NOT IN ('database.secret', 'auth_signup.reset_password');
+"""
+
+
 def get_neutralize_sql(custom_sql: str = "") -> str:
     """Build complete neutralization SQL.
 
@@ -107,7 +220,7 @@ def get_neutralize_sql(custom_sql: str = "") -> str:
     Returns:
         Complete SQL string ready to write to file
     """
-    sql = CORE_NEUTRALIZE_SQL.strip()
+    sql = CORE_NEUTRALIZE_SQL.strip() + "\n\n" + REMOVE_API_KEYS_SQL.strip()
     if custom_sql:
         sql += "\n\n-- Custom neutralization rules\n" + custom_sql.strip()
     return sql + "\n"

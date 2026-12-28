@@ -10,6 +10,8 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 
+from .. import icons
+
 
 class DockerExportProfileDialog(QDialog):
     """Dialog for creating/editing Docker export profiles."""
@@ -63,6 +65,7 @@ class DockerExportProfileDialog(QDialog):
         button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
+        icons.set_dialog_icons(button_box)
         button_box.accepted.connect(self._save)
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
@@ -84,6 +87,7 @@ class DockerExportProfileDialog(QDialog):
         self.output_dir_edit.setPlaceholderText("~/Documents/OdooBackups")
         output_layout.addWidget(self.output_dir_edit)
         browse_btn = QPushButton("Browse...")
+        icons.set_icon(browse_btn, 'folder')
         browse_btn.clicked.connect(self._browse_output_dir)
         output_layout.addWidget(browse_btn)
         layout.addRow("Output Directory:", output_layout)
@@ -122,6 +126,9 @@ class DockerExportProfileDialog(QDialog):
         self.extra_files_edit = QTextEdit()
         self.extra_files_edit.setPlaceholderText("full_update.sh\nscripts/custom.sh\n(one per line)")
         self.extra_files_edit.setMaximumHeight(80)
+        self.extra_files_edit.setToolTip(
+            "Looked for in the source base directory first, then in the user's home directory"
+        )
         layout.addRow("Extra Files (relative):", self.extra_files_edit)
 
     def _setup_docker_tab(self, tab):
@@ -129,7 +136,8 @@ class DockerExportProfileDialog(QDialog):
         layout.setSpacing(10)
 
         self.pg_version_combo = QComboBox()
-        self.pg_version_combo.addItems(["16", "15", "14", "13", "12"])
+        self.pg_version_combo.addItems(["17", "16", "15", "14", "13", "12"])
+        self.pg_version_combo.setCurrentText("16")
         layout.addRow("PostgreSQL Version:", self.pg_version_combo)
 
         self.py_version_combo = QComboBox()
@@ -163,7 +171,7 @@ class DockerExportProfileDialog(QDialog):
         layout.addRow("Git Clone Subdir:", self.git_subdir_edit)
 
         note_label = QLabel("(This subdir will be skipped in archive and cloned at runtime)")
-        note_label.setStyleSheet("color: gray; font-size: 9pt;")
+        note_label.setProperty('kind', 'muted')
         layout.addRow("", note_label)
 
         self.custom_sql_edit = QTextEdit()

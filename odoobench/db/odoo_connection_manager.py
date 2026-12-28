@@ -52,6 +52,46 @@ def _get_default_db_path() -> Path:
     return config_dir / 'connections.db'
 
 
+def get_backup_config(instance: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Get the settings of a connection that OdooBench needs for a backup or restore.
+
+    Local connections never use SSH.
+    """
+    config = {
+        'db_name': instance.get('db_name') or '',
+        'db_host': instance.get('db_host') or 'localhost',
+        'db_port': instance.get('db_port') or 5432,
+        'db_user': instance.get('db_user') or 'odoo',
+        'db_password': instance.get('db_password') or '',
+        'filestore_path': instance.get('filestore_path') or '',
+        'odoo_version': instance.get('odoo_version') or 'unknown',
+    }
+    if not instance.get('is_local'):
+        for key in ('pg_ssh_host', 'pg_ssh_port', 'pg_ssh_username', 'pg_ssh_password', 'pg_ssh_key_path'):
+            config[key] = instance.get(key)
+        if instance.get('ssh_username'):
+            config['use_ssh'] = True
+            config['ssh_connection_id'] = instance['id']
+    return config
+
+
+def is_same_database(first: Dict[str, Any], second: Dict[str, Any]) -> bool:
+    """Tell whether two connections lead to the same database, as far as their settings tell."""
+    return _locate_database(first) == _locate_database(second)
+
+
+def _locate_database(instance: Dict[str, Any]) -> tuple:
+    """Get the server, port and name of a database, as seen from this computer."""
+    local_names = ('localhost', '127.0.0.1', '::1', '')
+    server = (instance.get('db_host') or '').strip().lower()
+    if server in local_names and not instance.get('is_local'):
+        # The database runs on the server that SSH connects to
+        server = instance.get('pg_ssh_host') or (instance.get('host') if instance.get('ssh_username') else '')
+        server = (server or '').strip().lower()
+    return '' if server in local_names else server, instance.get('db_port') or 5432, instance.get('db_name') or ''
+
+
 class OdooInstanceManager:
     """
     Manage Odoo instance connections.
@@ -127,6 +167,7 @@ class OdooInstanceManager:
                 db_user TEXT DEFAULT 'odoo',
                 db_password TEXT,
                 db_name TEXT,
+                odoo_version TEXT,
 
                 -- Odoo web login (for OdooRPC sync)
                 odoo_user TEXT,
@@ -168,6 +209,10 @@ class OdooInstanceManager:
         for col in ['odoo_user', 'odoo_password']:
             if col not in columns:
                 cursor.execute(f"ALTER TABLE odoo_instances ADD COLUMN {col} TEXT")
+
+        # Migration: Add odoo_version column if it doesn't exist
+        if 'odoo_version' not in columns:
+            cursor.execute("ALTER TABLE odoo_instances ADD COLUMN odoo_version TEXT")
 
         # Create index for faster lookups
         cursor.execute("""
@@ -321,11 +366,11 @@ class OdooInstanceManager:
                 INSERT INTO odoo_instances (
                     name, host, ssh_port, ssh_username, ssh_password, ssh_key_path,
                     is_local, odoo_conf_path, log_path, filestore_path, addons_path,
-                    db_host, db_port, db_user, db_password, db_name,
+                    db_host, db_port, db_user, db_password, db_name, odoo_version,
                     odoo_user, odoo_password,
                     pg_ssh_host, pg_ssh_port, pg_ssh_username, pg_ssh_password, pg_ssh_key_path,
                     is_production, allow_restore, allow_sync, group_name, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 name,
                 config.get('host', 'localhost'),
@@ -343,6 +388,7 @@ class OdooInstanceManager:
                 config.get('db_user', 'odoo'),
                 db_password,
                 config.get('db_name'),
+                config.get('odoo_version') or None,
                 config.get('odoo_user'),
                 odoo_password,
                 config.get('pg_ssh_host'),
@@ -389,7 +435,7 @@ class OdooInstanceManager:
                     ssh_password = ?, ssh_key_path = ?, is_local = ?,
                     odoo_conf_path = ?, log_path = ?, filestore_path = ?,
                     addons_path = ?, db_host = ?, db_port = ?, db_user = ?,
-                    db_password = ?, db_name = ?,
+                    db_password = ?, db_name = ?, odoo_version = ?,
                     odoo_user = ?, odoo_password = ?,
                     pg_ssh_host = ?, pg_ssh_port = ?, pg_ssh_username = ?,
                     pg_ssh_password = ?, pg_ssh_key_path = ?,
@@ -414,6 +460,7 @@ class OdooInstanceManager:
                 config.get('db_user', 'odoo'),
                 db_password,
                 config.get('db_name'),
+                config.get('odoo_version') or None,
                 config.get('odoo_user'),
                 odoo_password,
                 config.get('pg_ssh_host'),
@@ -499,6 +546,7 @@ class OdooInstanceManager:
             'db_user': row['db_user'],
             'db_password': self._decrypt(row['db_password']),
             'db_name': row['db_name'],
+            'odoo_version': row['odoo_version'],
 
             # Odoo web login
             'odoo_user': row['odoo_user'] if 'odoo_user' in row.keys() else None,
@@ -534,7 +582,7 @@ class OdooInstanceManager:
         cursor = conn.cursor()
 
         cursor.execute("""
-            SELECT id, name, host, is_local, db_name, is_production,
+            SELECT id, name, host, is_local, db_host, db_port, db_name, is_production,
                    allow_restore, allow_sync, group_name
             FROM odoo_instances
             ORDER BY group_name, name
@@ -548,6 +596,8 @@ class OdooInstanceManager:
                 'name': row['name'],
                 'host': row['host'],
                 'is_local': bool(row['is_local']),
+                'db_host': row['db_host'],
+                'db_port': row['db_port'],
                 'db_name': row['db_name'],
                 'is_production': bool(row['is_production']),
                 'allow_restore': bool(row['allow_restore']),
@@ -659,8 +709,8 @@ class OdooInstanceManager:
 
         Args:
             instance_id: ID of the connection (can be None for operations involving multiple)
-            operation_type: 'backup', 'restore', or 'backup_restore'
-            status: 'success', 'failed', or 'in_progress'
+            operation_type: 'backup', 'restore', 'backup_restore' or 'docker_export'
+            status: 'success', 'failed', or 'cancelled'
             log_text: Full log output
             backup_file: Path to backup file (if applicable)
 
@@ -701,7 +751,7 @@ class OdooInstanceManager:
                 FROM operation_logs ol
                 LEFT JOIN odoo_instances oi ON ol.instance_id = oi.id
                 WHERE ol.instance_id = ?
-                ORDER BY ol.started_at DESC
+                ORDER BY ol.started_at DESC, ol.id DESC
                 LIMIT ?
             """, (instance_id, limit))
         else:
@@ -709,13 +759,25 @@ class OdooInstanceManager:
                 SELECT ol.*, oi.name as instance_name
                 FROM operation_logs ol
                 LEFT JOIN odoo_instances oi ON ol.instance_id = oi.id
-                ORDER BY ol.started_at DESC
+                ORDER BY ol.started_at DESC, ol.id DESC
                 LIMIT ?
             """, (limit,))
 
         rows = cursor.fetchall()
         conn.close()
 
+        return [dict(row) for row in rows]
+
+    def get_backup_history(self) -> List[Dict[str, Any]]:
+        """Get all operations that created a backup, or tried to, without their logs."""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("""
+            SELECT instance_id, operation_type, status, backup_file, completed_at
+            FROM operation_logs
+            WHERE operation_type IN ('backup', 'backup_restore')
+        """).fetchall()
+        conn.close()
         return [dict(row) for row in rows]
 
     def get_operation_log(self, log_id: int) -> Optional[Dict[str, Any]]:
@@ -769,8 +831,15 @@ class OdooInstanceManager:
                     'db_port': row['db_port'],
                     'db_user': row['db_user'],
                     'db_name': row['db_name'],
+                    'odoo_version': row['odoo_version'],
+                    'odoo_user': row['odoo_user'],
+                    'pg_ssh_host': row['pg_ssh_host'],
+                    'pg_ssh_port': row['pg_ssh_port'],
+                    'pg_ssh_username': row['pg_ssh_username'],
+                    'pg_ssh_key_path': row['pg_ssh_key_path'],
                     'is_production': bool(row['is_production']),
                     'allow_restore': bool(row['allow_restore']),
+                    'allow_sync': bool(row['allow_sync']),
                     'group_name': row['group_name'],
                     'notes': row['notes'],
                 })
@@ -791,6 +860,9 @@ class OdooInstanceManager:
             data = json.loads(json_data)
         except json.JSONDecodeError as e:
             return 0, 1, [f"Invalid JSON: {e}"]
+
+        if not isinstance(data, dict) or not isinstance(data.get('instances'), list):
+            return 0, 1, ["This is not an OdooBench connection export"]
 
         success_count = 0
         error_count = 0
@@ -813,8 +885,15 @@ class OdooInstanceManager:
                     'db_port': instance.get('db_port', 5432),
                     'db_user': instance.get('db_user', 'odoo'),
                     'db_name': instance.get('db_name'),
+                    'odoo_version': instance.get('odoo_version'),
+                    'odoo_user': instance.get('odoo_user'),
+                    'pg_ssh_host': instance.get('pg_ssh_host'),
+                    'pg_ssh_port': instance.get('pg_ssh_port'),
+                    'pg_ssh_username': instance.get('pg_ssh_username'),
+                    'pg_ssh_key_path': instance.get('pg_ssh_key_path'),
                     'is_production': instance.get('is_production', False),
                     'allow_restore': instance.get('allow_restore', False),
+                    'allow_sync': instance.get('allow_sync', False),
                     'group_name': instance.get('group_name'),
                     'notes': instance.get('notes'),
                 }

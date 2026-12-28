@@ -29,6 +29,8 @@ classifiers = [
 dependencies = [
     "cryptography>=41.0.0",
     "paramiko>=3.0.0",
+    "PyQt6>=6.5.0",
+    "odoorpc>=0.9.0",
 ]
 
 [project.optional-dependencies]
@@ -62,4 +64,4 @@ include-package-data = false
 version = {attr = "odoobench.version.__version__"}
 
 [tool.setuptools.package-data]
-odoobench = ["py.typed", "resources/*.png"]
+odoobench = ["py.typed", "resources/*.png", "resources/*.ico"]

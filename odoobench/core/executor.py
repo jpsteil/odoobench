@@ -3,7 +3,11 @@ Connection Executor abstraction for OdooBench
 Provides a unified interface for executing commands on local or remote machines
 """
 
+import codecs
+import shlex
 import subprocess
+import threading
+import time
 import os
 from abc import ABC, abstractmethod
 from typing import Iterator, Optional, Tuple
@@ -80,13 +84,18 @@ class ConnectionExecutor(ABC):
         pass
 
     @abstractmethod
-    def tail_file_follow(self, path: str, callback) -> None:
+    def tail_file_follow(self, path: str, callback, lines: int = 10, on_end=None) -> None:
         """
-        Follow a file (like tail -f) and call callback with new lines
+        Follow a file (like tail -F, so it survives log rotation)
+
+        The callbacks run on a background thread. Errors from tail are passed
+        to callback as lines.
 
         Args:
             path: Absolute path to the file
-            callback: Function to call with each new line
+            callback: Function to call with each line
+            lines: Number of existing lines to start with
+            on_end: Called if following ends without stop_tail(), e.g. a lost connection
         """
         pass
 
@@ -124,7 +133,8 @@ class LocalExecutor(ConnectionExecutor):
     """Execute commands on the local machine"""
 
     def __init__(self):
-        self._tail_running = False
+        self._tail_stop = None
+        self._tail_process = None
 
     def run_command(self, cmd: str, timeout: int = 30) -> Tuple[str, str, int]:
         """Execute a command locally"""
@@ -174,44 +184,37 @@ class LocalExecutor(ConnectionExecutor):
             return stdout
         raise IOError(f"Failed to tail file {path}: {stderr}")
 
-    def tail_file_follow(self, path: str, callback) -> None:
-        """Follow a local file with tail -f"""
-        import threading
-
-        self._tail_running = True
+    def tail_file_follow(self, path: str, callback, lines: int = 10, on_end=None) -> None:
+        """Follow a local file with tail -F"""
+        self.stop_tail()
+        stop = threading.Event()
+        process = subprocess.Popen(
+            ['tail', '-n', str(lines), '-F', path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors='replace'
+        )
+        self._tail_stop = stop
+        self._tail_process = process
 
         def follow():
-            try:
-                process = subprocess.Popen(
-                    ['tail', '-f', path],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True
-                )
-                self._tail_process = process
-
-                while self._tail_running:
-                    line = process.stdout.readline()
-                    if line:
-                        callback(line.rstrip('\n'))
-                    elif process.poll() is not None:
+            with process:
+                for line in process.stdout:
+                    if stop.is_set():
                         break
+                    callback(line.rstrip('\n'))
+            if on_end and not stop.is_set():
+                on_end()
 
-                process.terminate()
-            except Exception as e:
-                callback(f"Error following file: {e}")
-
-        self._tail_thread = threading.Thread(target=follow, daemon=True)
-        self._tail_thread.start()
+        threading.Thread(target=follow, daemon=True).start()
 
     def stop_tail(self) -> None:
         """Stop the tail follow operation"""
-        self._tail_running = False
-        if hasattr(self, '_tail_process') and self._tail_process:
-            try:
-                self._tail_process.terminate()
-            except:
-                pass
+        if self._tail_stop:
+            self._tail_stop.set()
+            self._tail_process.terminate()
+            self._tail_stop = self._tail_process = None
 
     def is_connected(self) -> bool:
         """Local is always connected"""
@@ -245,8 +248,7 @@ class SSHExecutor(ConnectionExecutor):
         self.username = username
         self.password = password
         self.key_path = key_path
-        self._tail_running = False
-        self._tail_client = None  # Only for tail_file_follow
+        self._tail_stop = None
 
     def _create_client(self) -> paramiko.SSHClient:
         """Create and connect a new SSH client."""
@@ -334,71 +336,57 @@ class SSHExecutor(ConnectionExecutor):
             return stdout
         raise IOError(f"Failed to tail remote file {path}: {stderr}")
 
-    def tail_file_follow(self, path: str, callback) -> None:
-        """Follow a remote file with tail -f.
+    def tail_file_follow(self, path: str, callback, lines: int = 10, on_end=None) -> None:
+        """Follow a remote file with tail -F.
 
         Note: This keeps a connection open while following. Call stop_tail() to close.
         """
-        import threading
-
-        self._tail_running = True
+        self.stop_tail()
+        stop = threading.Event()
+        self._tail_stop = stop
 
         def follow():
             client = None
-            channel = None
             try:
                 client = self._create_client()
-                self._tail_client = client  # Store for stop_tail
-                transport = client.get_transport()
-                channel = transport.open_session()
-                channel.exec_command(f"tail -f '{path}'")
+                # Notice a lost connection instead of waiting forever
+                client.get_transport().set_keepalive(30)
+                channel = client.get_transport().open_session()
+                channel.exec_command(f"tail -n {int(lines)} -F {shlex.quote(path)} 2>&1")
 
+                decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
                 buffer = ""
-                while self._tail_running:
+                while not stop.is_set():
                     if channel.recv_ready():
-                        data = channel.recv(4096).decode('utf-8', errors='replace')
-                        buffer += data
-                        while '\n' in buffer:
-                            line, buffer = buffer.split('\n', 1)
+                        buffer += decoder.decode(channel.recv(65536))
+                        *complete, buffer = buffer.split('\n')
+                        for line in complete:
                             callback(line)
-                    elif channel.exit_status_ready():
+                    elif channel.closed or channel.exit_status_ready():
+                        callback("Follow ended: the connection or the tail command was closed")
                         break
                     else:
-                        import time
                         time.sleep(0.1)
-
             except Exception as e:
-                if self._tail_running:  # Only report if not intentionally stopped
+                if not stop.is_set():
                     callback(f"Error following remote file: {e}")
             finally:
-                if channel:
-                    try:
-                        channel.close()
-                    except:
-                        pass
                 if client:
-                    try:
-                        client.close()
-                    except:
-                        pass
-                self._tail_client = None
+                    client.close()
+                if on_end and not stop.is_set():
+                    on_end()
 
-        self._tail_thread = threading.Thread(target=follow, daemon=True)
-        self._tail_thread.start()
+        threading.Thread(target=follow, daemon=True).start()
 
     def stop_tail(self) -> None:
-        """Stop the tail follow operation and close its connection."""
-        self._tail_running = False
-        if self._tail_client:
-            try:
-                self._tail_client.close()
-            except:
-                pass
-            self._tail_client = None
+        """Stop the tail follow operation; its thread then closes the connection."""
+        if self._tail_stop:
+            self._tail_stop.set()
+            self._tail_stop = None
 
     def is_connected(self) -> bool:
-        """Check if there's an active tail connection."""
-        return self._tail_client is not None
+        """Check if a file is being followed."""
+        return self._tail_stop is not None
 
     def disconnect(self) -> None:
         """Stop any active operations."""

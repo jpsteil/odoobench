@@ -17,9 +17,9 @@ def detect_gui_capability():
     if not os.environ.get('DISPLAY') and not os.environ.get('WAYLAND_DISPLAY') and not sys.platform.startswith('win') and not sys.platform == 'darwin':
         return False
 
-    # Check if tkinter is available
+    # Check if PyQt6 and the system libraries it needs are available
     try:
-        import tkinter
+        import PyQt6.QtWidgets
         return True
     except ImportError:
         return False
@@ -36,7 +36,7 @@ def should_launch_gui(args=None):
         if hasattr(args, 'gui') and args.gui:
             if not detect_gui_capability():
                 print("Error: GUI requested but not available.")
-                print("Please install tkinter: sudo apt-get install python3-tk")
+                print("It needs a display and PyQt6: pip install PyQt6")
                 print("Or use --cli flag to force CLI mode.")
                 sys.exit(1)
             return True
@@ -62,6 +62,10 @@ def main():
     parser = create_parser()
     args = parser.parse_args()
 
+    if args.create_launcher:
+        handle_create_launcher()
+        return
+
     # Check if we should launch GUI based on args and environment
     if should_launch_gui(args):
         launch_gui()
@@ -85,6 +89,9 @@ Examples:
   # Save a connection profile (do this first)
   odoobench --cli connections save --name prod --host db.example.com --user odoo --database mydb --filestore /var/lib/odoo
   odoobench --cli connections save --name dev --host localhost --user odoo --database devdb --allow-restore
+
+  # Save a connection to a remote server (--host is the database host as seen from that server)
+  odoobench --cli connections save --name uat --host localhost --user odoo --database uatdb --filestore /var/lib/odoo --ssh-host uat.example.com --ssh-user ubuntu --ssh-key ~/.ssh/id_ed25519
 
   # Backup using connection profile
   odoobench --cli backup --connection prod
@@ -111,6 +118,10 @@ Examples:
     parser.add_argument(
         "--gui", action="store_true",
         help="Force GUI mode (error if GUI not available)"
+    )
+    parser.add_argument(
+        "--create-launcher", action="store_true",
+        help="Add OdooBench to the applications menu (Linux) or the Start Menu (Windows)"
     )
 
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
@@ -150,6 +161,9 @@ Examples:
         "--neutralize", action="store_true",
         help="Neutralize database for testing (disable emails, crons, payment providers, etc.)"
     )
+    restore_parser.add_argument(
+        "--yes", "-y", action="store_true", help="Do not ask before overwriting the database"
+    )
 
     # Connections management
     conn_parser = subparsers.add_parser("connections", help="Manage saved connections")
@@ -163,7 +177,9 @@ Examples:
     # Save connection
     conn_save = conn_subparsers.add_parser("save", help="Save a new connection")
     conn_save.add_argument("--name", required=True, help="Connection name")
-    conn_save.add_argument("--host", required=True, help="Database host")
+    conn_save.add_argument(
+        "--host", required=True, help="Database host (as seen from the SSH server, if using SSH)"
+    )
     conn_save.add_argument("--port", type=int, default=5432, help="Database port")
     conn_save.add_argument("--database", help="Database name")
     conn_save.add_argument("--user", default="odoo", help="Database user")
@@ -174,10 +190,19 @@ Examples:
         "--allow-restore", action="store_true",
         help="Allow restore operations to this connection (use for dev/test only, not production)"
     )
+    conn_save.add_argument("--group", default="Default", help="Group to list the connection under")
+    conn_save.add_argument("--ssh-host", help="SSH server to run backups and restores on")
+    conn_save.add_argument("--ssh-port", type=int, default=22, help="SSH port (default: 22)")
+    conn_save.add_argument("--ssh-user", help="SSH username (required with --ssh-host)")
+    conn_save.add_argument("--ssh-key", help="Path to the SSH private key file")
+    conn_save.add_argument(
+        "--ssh-password", help="SSH password (will prompt if neither this nor --ssh-key is given)"
+    )
 
     # Delete connection
     conn_delete = conn_subparsers.add_parser("delete", help="Delete a connection")
     conn_delete.add_argument("name", help="Connection name to delete")
+    conn_delete.add_argument("--yes", "-y", action="store_true", help="Do not ask for confirmation")
 
     # Test connection
     conn_test = conn_subparsers.add_parser("test", help="Test a connection")
@@ -248,10 +273,6 @@ Examples:
 
 def handle_cli(parser, args):
     """Handle CLI-specific logic"""
-    from .core.backup_restore import OdooBench
-    from .db.connection_manager import ConnectionManager
-    from .utils.config import Config
-
     if not args.command and not args.gui and not args.cli:
         # No command and no GUI available, show help
         parser.print_help()
@@ -285,19 +306,64 @@ def handle_cli(parser, args):
         sys.exit(1)
 
 
+def handle_create_launcher():
+    """Create a launcher for the desktop"""
+    from .launcher import create_launcher
+    try:
+        print(f"Created launcher: {create_launcher()}")
+    except Exception as e:
+        print(f"Error: The launcher could not be created: {e}")
+        sys.exit(1)
+
+
 def launch_gui():
     """Launch the GUI interface"""
     from .gui_launcher import main as gui_main
     gui_main()
 
 
+def find_connection(conn_manager, name):
+    """Get a saved connection by name, or exit with an error"""
+    instance = conn_manager.get_instance_by_name(name)
+    if not instance:
+        print(f"Error: Connection '{name}' not found")
+        print("\nAvailable connections:")
+        for inst in conn_manager.list_instances():
+            print(f"  - {inst['name']}")
+        print("\nUse 'odoobench --cli connections save' to create a new connection")
+        sys.exit(1)
+    return instance
+
+
+def use_database(config, db_name):
+    """Switch a connection's settings to another database on the same server"""
+    path = config["filestore_path"].rstrip("/")
+    if path and db_name != config["db_name"]:
+        # The path may end in the connection's own database, so point it at the
+        # folder that holds the filestores of all databases
+        parent, last = os.path.split(path)
+        if os.path.basename(parent) == "filestore":
+            path = parent
+        elif last != "filestore":
+            path = os.path.join(path, "filestore")
+        config["filestore_path"] = path
+    config["db_name"] = db_name
+
+
+def confirm(question, assume_yes):
+    """Ask a yes/no question. Scripts, which have no terminal, are not asked."""
+    if assume_yes or not sys.stdin.isatty():
+        return True
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
 def handle_backup(args):
     """Handle backup command"""
     from .core.backup_restore import OdooBench
-    from .db.connection_manager import ConnectionManager
+    from .db.odoo_connection_manager import OdooInstanceManager, get_backup_config
     from .utils.config import Config
 
-    conn_manager = ConnectionManager()
+    conn_manager = OdooInstanceManager()
     config = Config()
 
     # Build configuration
@@ -305,27 +371,10 @@ def handle_backup(args):
 
     if args.connection:
         # Load from saved connection (preferred method)
-        connections = conn_manager.list_connections()
-        conn = next((c for c in connections if c["name"] == args.connection), None)
-        if not conn:
-            print(f"Error: Connection '{args.connection}' not found")
-            print("\nAvailable connections:")
-            for c in connections:
-                print(f"  - {c['name']}")
-            print("\nUse 'odoobench --cli connections save' to create a new connection")
-            sys.exit(1)
-
-        conn_data = conn_manager.get_odoo_connection(conn["id"])
-        backup_config.update(
-            {
-                "db_name": args.name or conn_data["database"],  # Allow override with --name
-                "db_host": conn_data["host"],
-                "db_port": conn_data["port"],
-                "db_user": conn_data["username"],
-                "db_password": conn_data["password"],
-                "filestore_path": conn_data["filestore_path"],
-            }
-        )
+        instance = find_connection(conn_manager, args.connection)
+        backup_config = get_backup_config(instance)
+        if args.name:
+            use_database(backup_config, args.name)  # Allow override with --name
 
         if not backup_config["db_name"]:
             print("Error: Database name not specified. Use --name to specify the database to backup")
@@ -357,21 +406,23 @@ def handle_backup(args):
     backup_config["backup_dir"] = args.output_dir or config.get_backup_dir()
 
     # Perform backup
+    backup_restore = OdooBench(conn_manager=conn_manager)
     try:
-        backup_restore = OdooBench()
         backup_file = backup_restore.backup(backup_config)
         print(f"Backup completed successfully: {backup_file}")
     except Exception as e:
         print(f"Backup failed: {e}")
         sys.exit(1)
+    finally:
+        backup_restore.cleanup()
 
 
 def handle_restore(args):
     """Handle restore command"""
     from .core.backup_restore import OdooBench
-    from .db.connection_manager import ConnectionManager
+    from .db.odoo_connection_manager import OdooInstanceManager, get_backup_config
 
-    conn_manager = ConnectionManager()
+    conn_manager = OdooInstanceManager()
 
     # Check if backup file exists
     if not Path(args.file).exists():
@@ -383,35 +434,18 @@ def handle_restore(args):
 
     if args.connection:
         # Load from saved connection (preferred method)
-        connections = conn_manager.list_connections()
-        conn = next((c for c in connections if c["name"] == args.connection), None)
-        if not conn:
-            print(f"Error: Connection '{args.connection}' not found")
-            print("\nAvailable connections:")
-            for c in connections:
-                print(f"  - {c['name']}")
-            print("\nUse 'odoobench --cli connections save' to create a new connection")
-            sys.exit(1)
-
-        conn_data = conn_manager.get_odoo_connection(conn["id"])
+        instance = find_connection(conn_manager, args.connection)
 
         # Check if restore is allowed for this connection
-        if not conn_data.get('allow_restore', False):
+        if not instance["allow_restore"]:
             print(f"Error: Restore operations are not allowed for connection '{args.connection}'")
             print("This is a safety feature to prevent accidental restores to production databases.")
             print("To enable restore for this connection, edit it and enable the 'Allow Restore' option.")
             sys.exit(1)
 
-        restore_config.update(
-            {
-                "db_name": args.name or conn_data["database"],  # Allow override with --name
-                "db_host": conn_data["host"],
-                "db_port": conn_data["port"],
-                "db_user": conn_data["username"],
-                "db_password": conn_data["password"],
-                "filestore_path": conn_data["filestore_path"],
-            }
-        )
+        restore_config = get_backup_config(instance)
+        if args.name:
+            use_database(restore_config, args.name)  # Allow override with --name
 
         if not restore_config["db_name"]:
             print("Error: Database name not specified. Use --name to specify the target database")
@@ -442,9 +476,18 @@ def handle_restore(args):
     restore_config["restore_filestore"] = not args.no_filestore
     restore_config["neutralize"] = args.neutralize
 
+    print(f"This will replace the database {restore_config['db_name']} @ {restore_config['db_host']}")
+    if restore_config["restore_filestore"] and restore_config["filestore_path"]:
+        print(f"and its filestore in {restore_config['filestore_path']}")
+    if not args.neutralize:
+        print("WARNING: --neutralize is not set. Emails and scheduled actions will be live in the copy.")
+    if not confirm("Continue?", args.yes):
+        print("Restore cancelled. Nothing was changed.")
+        sys.exit(1)
+
     # Perform restore
+    backup_restore = OdooBench(conn_manager=conn_manager)
     try:
-        backup_restore = OdooBench()
         success = backup_restore.restore(restore_config, args.file)
         if success:
             print(f"Restore completed successfully to database: {restore_config['db_name']}")
@@ -452,104 +495,114 @@ def handle_restore(args):
                 print("Database has been neutralized for testing:")
                 print("   - All outgoing mail servers disabled")
                 print("   - All scheduled actions (crons) disabled")
-                print("   - Payment acquirers disabled")
+                print("   - Payment providers disabled")
+                print("   - Shipping carriers disabled")
+                print("   - Outgoing webhooks disabled")
+                print("   - API keys removed")
                 print("   - Email queue cleared")
                 print("   - Company names prefixed with [TEST]")
     except Exception as e:
         print(f"Restore failed: {e}")
         sys.exit(1)
+    finally:
+        backup_restore.cleanup()
 
 
 def handle_connections(args):
     """Handle connections management"""
-    from .db.connection_manager import ConnectionManager
+    from .db.odoo_connection_manager import OdooInstanceManager, get_backup_config
 
-    conn_manager = ConnectionManager()
+    conn_manager = OdooInstanceManager()
 
     if args.conn_action == "list":
-        connections = conn_manager.list_connections()
-        if not connections:
+        instances = conn_manager.list_instances()
+        if not instances:
             print("No saved connections found.")
         else:
             print("\nSaved Connections:")
             print("-" * 60)
-            for conn in connections:
-                # Get full connection details for Odoo connections
-                if conn['type'] == 'odoo':
-                    conn_data = conn_manager.get_odoo_connection(conn['id'])
-                    allow_restore = conn_data.get('allow_restore', False)
-                    restore_status = " [restore enabled]" if allow_restore else " [restore disabled]"
-                else:
-                    restore_status = ""
-
-                print(f"  [{conn['type'].upper()}] {conn['name']}{restore_status}")
-                print(f"    Host: {conn['host']}:{conn['port']}")
-                if conn["type"] == "odoo" and conn.get("database"):
-                    print(f"    Database: {conn['database']}")
-                print(f"    User: {conn.get('username', 'N/A')}")
+            for summary in instances:
+                instance = conn_manager.get_instance(summary["id"])
+                restore_status = "[restore enabled]" if instance["allow_restore"] else "[restore disabled]"
+                print(f"  {instance['name']} {restore_status}")
+                print(f"    Database: {instance['db_name'] or 'N/A'} @ {instance['db_host']}:{instance['db_port']}")
+                print(f"    User: {instance['db_user'] or 'N/A'}")
+                if instance["ssh_username"] and not instance["is_local"]:
+                    print(f"    SSH: {instance['ssh_username']}@{instance['host']}:{instance['ssh_port']}")
                 print()
 
     elif args.conn_action == "save":
+        if conn_manager.get_instance_by_name(args.name):
+            print(f"Error: Connection '{args.name}' already exists")
+            print("Edit it in the GUI, or delete it first with 'connections delete'")
+            sys.exit(1)
+        if args.ssh_host and not args.ssh_user:
+            print("Error: --ssh-user is required with --ssh-host")
+            sys.exit(1)
+        if not args.ssh_host and (args.ssh_user or args.ssh_key or args.ssh_password):
+            print("Error: --ssh-host is required for a connection that uses SSH")
+            sys.exit(1)
+
         password = args.password
         if password is None:
             password = getpass.getpass("Database password (optional): ")
 
         config = {
-            "host": args.host,
-            "port": args.port,
-            "database": args.database,
-            "username": args.user,
-            "password": password if password else None,
+            "db_host": args.host,
+            "db_port": args.port,
+            "db_name": args.database,
+            "db_user": args.user,
+            "db_password": password,
             "filestore_path": args.filestore,
             "odoo_version": args.odoo_version,
             "allow_restore": args.allow_restore,
+            "group_name": args.group,
+            "is_local": not args.ssh_host,
         }
+        if args.ssh_host:
+            ssh_password = args.ssh_password
+            if ssh_password is None and not args.ssh_key:
+                ssh_password = getpass.getpass("SSH password: ")
+            config.update(
+                host=args.ssh_host,
+                ssh_port=args.ssh_port,
+                ssh_username=args.ssh_user,
+                ssh_password=ssh_password,
+                ssh_key_path=os.path.expanduser(args.ssh_key) if args.ssh_key else None,
+            )
 
-        if conn_manager.save_odoo_connection(args.name, config):
-            print(f"Connection '{args.name}' saved successfully")
-            if args.allow_restore:
-                print("Warning: Restore operations are enabled for this connection")
-                print("   This should only be used for development/test databases")
-            else:
-                print("Restore operations are disabled (production safe)")
+        conn_manager.save_instance(args.name, config)
+        print(f"Connection '{args.name}' saved successfully")
+        if args.allow_restore:
+            print("Warning: Restore operations are enabled for this connection")
+            print("   This should only be used for development/test databases")
         else:
-            print(f"Failed to save connection '{args.name}'")
+            print("Restore operations are disabled (production safe)")
 
     elif args.conn_action == "delete":
-        connections = conn_manager.list_connections()
-        conn = next((c for c in connections if c["name"] == args.name), None)
-        if not conn:
-            print(f"Error: Connection '{args.name}' not found")
+        instance = find_connection(conn_manager, args.name)
+        if not confirm(f"Delete connection '{args.name}'? The GUI uses it too.", args.yes):
+            print("Nothing was deleted.")
             sys.exit(1)
-
-        if conn["type"] == "odoo":
-            success = conn_manager.delete_odoo_connection(conn["id"])
-        elif conn["type"] == "ssh":
-            success = conn_manager.delete_ssh_connection(conn["id"])
-        else:
-            success = False
-
-        if success:
+        if conn_manager.delete_instance(instance["id"]):
             print(f"Connection '{args.name}' deleted successfully")
         else:
             print(f"Failed to delete connection '{args.name}'")
-
-    elif args.conn_action == "test":
-        connections = conn_manager.list_connections()
-        conn = next((c for c in connections if c["name"] == args.name), None)
-        if not conn:
-            print(f"Error: Connection '{args.name}' not found")
             sys.exit(1)
 
-        if conn["type"] == "odoo":
-            conn_data = conn_manager.get_odoo_connection(conn["id"])
-            print(f"Testing connection '{args.name}'...")
-            # Here you would implement actual connection testing
-            # For now, just show the configuration
-            print(f"  Host: {conn_data['host']}:{conn_data['port']}")
-            print(f"  Database: {conn_data.get('database', 'N/A')}")
-            print(f"  User: {conn_data['username']}")
-            print("  Connection test not yet implemented")
+    elif args.conn_action == "test":
+        from .core.backup_restore import OdooBench
+
+        instance = find_connection(conn_manager, args.name)
+        print(f"Testing connection '{args.name}'...")
+        bench = OdooBench(conn_manager=conn_manager)
+        try:
+            success, message = bench.test_connection(get_backup_config(instance))
+        finally:
+            bench.cleanup()
+        print(message)
+        if not success:
+            sys.exit(1)
 
     else:
         print("Error: No connection action specified")
@@ -568,26 +621,22 @@ def handle_from_config(args):
         sys.exit(1)
 
     # Parse odoo.conf file
-    import configparser
-    odoo_config = configparser.ConfigParser()
-    odoo_config.read(config_file)
-
-    if "options" not in odoo_config:
-        print("Error: Invalid odoo.conf file (no 'options' section)")
+    try:
+        conf = OdooBench.parse_odoo_conf(config_file)
+    except Exception as e:
+        print(f"Error: Could not read {args.config_file}: {e}")
         sys.exit(1)
 
-    options = odoo_config["options"]
     config = Config()
 
     # Build backup configuration from odoo.conf
     backup_config = {
-        "db_name": options.get("db_name", ""),
-        "db_host": options.get("db_host", "localhost"),
-        "db_port": int(options.get("db_port", 5432)),
-        "db_user": options.get("db_user", "odoo"),
-        "db_password": options.get("db_password", ""),
-        "filestore_path": options.get("data_dir", ""),
-        "backup_filestore": bool(options.get("data_dir")),
+        "db_name": conf["database"],
+        "db_host": conf["host"],
+        "db_port": conf["port"],
+        "db_user": conf["username"],
+        "db_password": conf["password"],
+        "filestore_path": conf["filestore_path"],
         "backup_dir": args.output_dir or config.get_backup_dir(),
     }
 
@@ -598,20 +647,24 @@ def handle_from_config(args):
     if args.backup:
         print(f"Creating backup from config: {args.config_file}")
         print(f"Database: {backup_config['db_name']}")
+        if conf["default_filestore"]:
+            print(f"data_dir is not set, so using Odoo's default: {conf['filestore_path']}")
+        backup_restore = OdooBench()
         try:
-            backup_restore = OdooBench()
             backup_file = backup_restore.backup(backup_config)
             print(f"Backup completed successfully: {backup_file}")
         except Exception as e:
             print(f"Backup failed: {e}")
             sys.exit(1)
+        finally:
+            backup_restore.cleanup()
     else:
         print("Config file loaded. Use --backup to create a backup.")
 
 
 def handle_docker_export(args):
     """Handle docker-export command"""
-    from .db.odoo_connection_manager import OdooInstanceManager
+    from .db.odoo_connection_manager import OdooInstanceManager, get_backup_config
     from .docker.exporter import DockerExporter
     from .utils.config import Config
     import json
@@ -674,12 +727,7 @@ def handle_docker_export(args):
 
     # Build source config from instance
     source_config = {
-        'db_name': instance['db_name'],
-        'db_host': instance['db_host'],
-        'db_port': instance['db_port'],
-        'db_user': instance['db_user'],
-        'db_password': instance['db_password'],
-        'filestore_path': instance['filestore_path'],
+        **get_backup_config(instance),
         'is_local': instance['is_local'],
         'host': instance['host'],
         'ssh_port': instance['ssh_port'],
@@ -687,11 +735,6 @@ def handle_docker_export(args):
         'ssh_password': instance['ssh_password'],
         'ssh_key_path': instance['ssh_key_path'],
     }
-
-    # Check for SSH connection requirement
-    if not source_config['is_local']:
-        source_config['use_ssh'] = True
-        source_config['ssh_connection_id'] = instance['id']
 
     print(f"Creating Docker export for: {instance['name']}")
     print(f"Database: {source_config['db_name']}")

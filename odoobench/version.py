@@ -1,24 +1,21 @@
 """Version checking for OdooBench."""
 
+import json
+import sys
 import threading
 import urllib.request
-import json
+from pathlib import Path
 
-__version__ = "0.1.13"
+__version__ = "0.2.0"
 
-
-def get_installed_version():
-    """Get the currently installed version."""
-    return __version__
+PYPI_URL = "https://pypi.org/pypi/odoobench/json"
 
 
 def get_pypi_version():
-    """Fetch the latest version from PyPI."""
+    """Fetch the latest version from PyPI. Returns None if that fails."""
     try:
-        url = "https://pypi.org/pypi/odoobench/json"
-        with urllib.request.urlopen(url, timeout=5) as response:
-            data = json.loads(response.read().decode())
-            return data["info"]["version"]
+        with urllib.request.urlopen(PYPI_URL, timeout=5) as response:
+            return json.loads(response.read().decode())["info"]["version"]
     except Exception:
         return None
 
@@ -38,20 +35,30 @@ def is_newer_version(pypi_version, installed_version):
 
 
 def check_for_updates(callback):
-    """Check for updates in background thread.
+    """Check for updates in a background thread.
 
     Args:
-        callback: Function to call with (has_update, latest_version) or (False, None) on error
+        callback: Function to call in that thread with (has_update, latest_version).
+            The version is None if PyPI could not be reached.
     """
     def do_check():
-        try:
-            latest = get_pypi_version()
-            if latest and is_newer_version(latest, __version__):
-                callback(True, latest)
-            else:
-                callback(False, latest)
-        except Exception:
-            callback(False, None)
+        latest = get_pypi_version()
+        callback(bool(latest) and is_newer_version(latest, __version__), latest)
 
-    thread = threading.Thread(target=do_check, daemon=True)
-    thread.start()
+    threading.Thread(target=do_check, daemon=True).start()
+
+
+def get_source_directory():
+    """Get the folder that contains the package, or None if it was installed with pip or pipx."""
+    parent = Path(__file__).resolve().parent.parent
+    return None if parent.name in ("site-packages", "dist-packages") else parent
+
+
+def get_upgrade_command():
+    """Get the command that upgrades the running copy, or None if it runs from a source folder."""
+    if get_source_directory():
+        return None
+    if "pipx" in Path(sys.prefix).parts:
+        return "pipx upgrade odoobench"
+    python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
+    return f"{python} -m pip install --upgrade odoobench"

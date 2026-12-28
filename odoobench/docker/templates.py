@@ -125,6 +125,7 @@ ENTRYPOINT_TEMPLATE = Template("""\
 set -e
 
 INIT_FLAG="/opt/odoo/filestore/.initialized"
+RESTORED_FLAG="/opt/odoo/filestore/.database_restored"
 DB_NAME="$${DB_NAME:-${db_name}}"
 DB_HOST="$${DB_HOST:-db}"
 DB_PORT="$${DB_PORT:-5432}"
@@ -146,21 +147,37 @@ if [ ! -f "$$INIT_FLAG" ]; then
     echo "  First-boot initialization"
     echo "============================================"
 
-    # Step 1: Create database if it doesn't exist
-    echo "[1/5] Creating database $$DB_NAME..."
-    psql -h "$$DB_HOST" -p "$$DB_PORT" -U "$$DB_USER" -d postgres \\
-        -tc "SELECT 1 FROM pg_database WHERE datname = '$$DB_NAME'" | grep -q 1 \\
-        || createdb -h "$$DB_HOST" -p "$$DB_PORT" -U "$$DB_USER" "$$DB_NAME"
+    if [ -f "$$RESTORED_FLAG" ]; then
+        # An earlier start stopped after the restore. Don't load the dump twice.
+        echo "[1/5] [2/5] Database was already restored, skipping."
+    else
+        # Step 1: Create database if it doesn't exist
+        echo "[1/5] Creating database $$DB_NAME..."
+        psql -h "$$DB_HOST" -p "$$DB_PORT" -U "$$DB_USER" -d postgres \\
+            -tc "SELECT 1 FROM pg_database WHERE datname = '$$DB_NAME'" | grep -q 1 \\
+            || createdb -h "$$DB_HOST" -p "$$DB_PORT" -U "$$DB_USER" "$$DB_NAME"
 
-    # Step 2: Restore database dump
-    echo "[2/5] Restoring database from dump..."
-    gunzip -c /opt/odoo/init/database.sql.gz | \\
-        psql -h "$$DB_HOST" -p "$$DB_PORT" -U "$$DB_USER" -d "$$DB_NAME" -q
+        # Step 2: Restore database dump
+        echo "[2/5] Restoring database from dump..."
+        gunzip -c /opt/odoo/init/database.sql.gz | \\
+            psql -h "$$DB_HOST" -p "$$DB_PORT" -U "$$DB_USER" -d "$$DB_NAME" -q
+        touch "$$RESTORED_FLAG"
+    fi
 
     # Step 3: Run neutralization SQL (BEFORE filestore - no lag with un-neutralized data)
     echo "[3/5] Neutralizing database..."
-    psql -h "$$DB_HOST" -p "$$DB_PORT" -U "$$DB_USER" -d "$$DB_NAME" \\
-        -f /opt/odoo/neutralize.sql -q
+    # All or nothing. Never start Odoo on a database that is not neutralized.
+    if ! psql -h "$$DB_HOST" -p "$$DB_PORT" -U "$$DB_USER" -d "$$DB_NAME" \\
+        -X -v ON_ERROR_STOP=1 -1 -f /opt/odoo/neutralize.sql -q; then
+        echo "============================================"
+        echo "  ERROR: NEUTRALIZING THE DATABASE FAILED"
+        echo "  Odoo was NOT started: emails, scheduled actions and"
+        echo "  payments would be live. The reason is shown above."
+        echo "  Fix neutralize.sql, then run:"
+        echo "    docker compose up -d --build"
+        echo "============================================"
+        exit 1
+    fi
 
     # Step 4: Extract filestore
     echo "[4/5] Extracting filestore..."
@@ -171,6 +188,7 @@ if [ ! -f "$$INIT_FLAG" ]; then
 
     # Step 5: Mark as initialized
     touch "$$INIT_FLAG"
+    rm -f "$$RESTORED_FLAG"
     echo "[5/5] Initialization complete."
     echo "============================================"
 fi
@@ -341,6 +359,12 @@ ensure_up() {
 run_odoo() {
     ensure_up
     if [ $$# -gt 0 ]; then
+        # Upgrades bypass the entrypoint, so check that it finished its setup
+        if ! $$COMPOSE run --rm -T --no-deps --entrypoint test odoo -f /opt/odoo/filestore/.initialized; then
+            echo "Error: The database is not restored and neutralized yet, so Odoo was not run."
+            echo "Setup is still running or has failed. Check: $$COMPOSE logs odoo"
+            exit 1
+        fi
         echo "Stopping Odoo for upgrade..."
         $$COMPOSE stop odoo
         echo "Running: odoo-bin -c $$ODOO_CONF $$*"
