@@ -7,11 +7,14 @@ import os
 import sys
 import sqlite3
 import base64
+from datetime import date
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+from ..core.trends import Reading
 
 
 def _get_default_db_path() -> Path:
@@ -79,6 +82,12 @@ def get_backup_config(instance: Dict[str, Any]) -> Dict[str, Any]:
 def is_same_database(first: Dict[str, Any], second: Dict[str, Any]) -> bool:
     """Tell whether two connections lead to the same database, as far as their settings tell."""
     return _locate_database(first) == _locate_database(second)
+
+
+def get_database_source(instance: Dict[str, Any]) -> str:
+    """Get the name under which readings of a database are saved, the same for all its connections."""
+    server, port, name = _locate_database(instance)
+    return f"database {server}:{port}/{name}"
 
 
 def _locate_database(instance: Dict[str, Any]) -> tuple:
@@ -305,6 +314,17 @@ class OdooInstanceManager:
                 FOREIGN KEY (source_instance_id) REFERENCES odoo_instances(id) ON DELETE CASCADE,
                 FOREIGN KEY (target_instance_id) REFERENCES odoo_instances(id) ON DELETE CASCADE,
                 UNIQUE(model, source_instance_id, source_id, target_instance_id)
+            )
+        """)
+
+        # Sizes of databases and disks over time, one reading per day
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS server_readings (
+                source TEXT NOT NULL,
+                day TEXT NOT NULL,
+                used INTEGER NOT NULL,
+                total INTEGER,
+                PRIMARY KEY (source, day)
             )
         """)
 
@@ -779,6 +799,26 @@ class OdooInstanceManager:
         """).fetchall()
         conn.close()
         return [dict(row) for row in rows]
+
+    def save_reading(self, source: str, day: date, used: int, total: int = None):
+        """Save the size of a database or disk. A day has one reading, the last one."""
+        conn = sqlite3.connect(self.db_path)
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO server_readings (source, day, used, total) VALUES (?, ?, ?, ?)",
+                (source, day.isoformat(), used, total),
+            )
+        conn.close()
+
+    def get_readings(self, source: str, since: date) -> List[Reading]:
+        """Get the readings of a database or disk, oldest first."""
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute(
+            "SELECT day, used, total FROM server_readings WHERE source = ? AND day >= ? ORDER BY day",
+            (source, since.isoformat()),
+        ).fetchall()
+        conn.close()
+        return [Reading(date.fromisoformat(day), used, total) for day, used, total in rows]
 
     def get_operation_log(self, log_id: int) -> Optional[Dict[str, Any]]:
         """Get a single operation log by ID"""

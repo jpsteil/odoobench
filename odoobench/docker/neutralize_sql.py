@@ -141,6 +141,27 @@ VALUES (
 # miss, including custom ones, are covered too. Tables that hold connections to
 # outside services are matched broadly. All other tables are matched narrowly,
 # because names like access_token are also used for portal links and documents.
+CANCEL_QUEUE_JOBS_SQL = """
+-- Cancel background jobs of the module queue_job that have not finished. This includes
+-- the ones that were running, because Odoo puts those back in the queue when it starts.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'queue_job' AND column_name = 'date_cancelled'
+    ) THEN
+        UPDATE queue_job SET state = 'cancelled', date_cancelled = now() AT TIME ZONE 'UTC'
+        WHERE state IN ('wait_dependencies', 'pending', 'enqueued', 'started');
+    ELSIF EXISTS (
+        SELECT FROM information_schema.tables
+        WHERE table_schema = current_schema() AND table_name = 'queue_job'
+    ) THEN
+        -- Old versions cannot cancel. Failed jobs do not run by themselves either.
+        UPDATE queue_job SET state = 'failed' WHERE state IN ('pending', 'enqueued', 'started');
+    END IF;
+END $$;
+"""
+
 REMOVE_API_KEYS_SQL = """
 -- Remove the API keys users created to sign in to Odoo
 DO $$
@@ -220,7 +241,9 @@ def get_neutralize_sql(custom_sql: str = "") -> str:
     Returns:
         Complete SQL string ready to write to file
     """
-    sql = CORE_NEUTRALIZE_SQL.strip() + "\n\n" + REMOVE_API_KEYS_SQL.strip()
+    sql = "\n\n".join(
+        part.strip() for part in (CORE_NEUTRALIZE_SQL, CANCEL_QUEUE_JOBS_SQL, REMOVE_API_KEYS_SQL)
+    )
     if custom_sql:
         sql += "\n\n-- Custom neutralization rules\n" + custom_sql.strip()
     return sql + "\n"

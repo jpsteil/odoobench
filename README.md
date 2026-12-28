@@ -107,6 +107,7 @@ The GUI automatically launches when:
 
 The GUI provides:
 - Visual connection management
+- An overview of each connection: server health, backups, recent errors, scheduled jobs, stuck emails, growth, and whether a test copy is neutralized
 - Easy backup/restore operations
 - Progress tracking
 - Connection testing

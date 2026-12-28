@@ -2,9 +2,10 @@
 
 import os
 import queue
+import shutil
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 
 from PyQt6.QtWidgets import (
@@ -17,15 +18,18 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSettings, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence
 
-from ..db.odoo_connection_manager import OdooInstanceManager, get_backup_config
+from ..db.odoo_connection_manager import OdooInstanceManager, get_backup_config, get_database_source, is_same_database
 from ..core.executor import create_executor
+from ..core.server_status import get_server_status, get_stuck_work
+from ..core.trends import get_trend
 from ..launcher import RESOURCES
 from ..core.backup_restore import OdooBench, OperationCancelled
-from ..core.backup_status import format_age, get_backup_overview
+from ..core.backup_status import BackupStatus, format_age, get_backup_overview
 from .. import version
 from ..version import __version__
 
 from . import icons, theme
+from .widgets.background import run_in_background
 from .widgets.backup_files import BackupFilesTab
 from .widgets.backup_page import BackupPage
 from .widgets.backup_restore_page import BackupRestorePage
@@ -36,12 +40,15 @@ from .widgets.environment import (
     ConnectionDelegate, ConnectionTabBar, EnvironmentBanner, database_text
 )
 from .widgets.log_viewer import LogViewer
+from .widgets.overview_page import TEST_ENVIRONMENTS, OverviewPage, list_live
+from .widgets.page_tabs import PageTabs
 from .widgets.progress_widget import ProgressWidget
 from .widgets.restore_page import RestorePage
 from .widgets.toast import ToastStack
 from .dialogs.connection_dialog import ConnectionDialog
 from .dialogs.settings_dialog import SettingsDialog
 from .dialogs.about_dialog import AboutDialog
+from .dialogs.stuck_work_dialog import StuckWorkDialog
 from .dialogs.sync_dialog import SyncDialog
 
 
@@ -651,22 +658,26 @@ class MainWindow(QMainWindow):
         layout.addWidget(EnvironmentBanner(instance))
 
         # Feature tabs
-        feature_tabs = QTabWidget()
+        feature_tabs = PageTabs()
         layout.addWidget(feature_tabs)
 
         instance_id = instance['id']
 
+        # Overview tab
+        overview_tab = self._create_overview_tab(instance)
+        feature_tabs.add_page(overview_tab, icons.icon('server'), "Overview")
+
         # Logs tab
-        logs_tab, container.stop_follow = self._create_logs_tab(instance, executor)
-        feature_tabs.addTab(logs_tab, icons.icon('logs'), "Logs")
+        logs_tab, container.stop_follow, show_errors = self._create_logs_tab(instance, executor)
+        feature_tabs.add_page(logs_tab, icons.icon('logs'), "Logs")
 
         # Database tab
         db_tab = self._create_database_tab(instance)
-        feature_tabs.addTab(db_tab, icons.icon('database'), "Database")
+        feature_tabs.add_page(db_tab, icons.icon('database'), "Database")
 
         # Backup tab
         backup_tab = self._create_backup_tab(instance)
-        feature_tabs.addTab(self._scrollable(backup_tab), icons.icon('backup'), "Backup")
+        feature_tabs.add_page(self._scrollable(backup_tab), icons.icon('backup'), "Backup")
 
         # Restore tab (if allowed)
         container.refresh_restore_list = lambda: None
@@ -676,22 +687,22 @@ class MainWindow(QMainWindow):
             restore_tab = self._create_restore_tab(instance)
             container.refresh_restore_list = restore_tab.refresh
             container.select_restore_file = restore_tab.select_file
-            feature_tabs.addTab(self._scrollable(restore_tab), icons.icon('restore'), "Restore")
+            feature_tabs.add_page(self._scrollable(restore_tab), icons.icon('restore'), "Restore")
 
         # Backup & Restore tab
         br_tab = self._create_backup_restore_tab(instance)
-        feature_tabs.addTab(self._scrollable(br_tab), icons.icon('sync'), "Backup && Restore")
+        feature_tabs.add_page(self._scrollable(br_tab), icons.icon('sync'), "Backup && Restore")
 
         # History tab
         history_tab, container.refresh_history = self._create_history_tab(instance)
-        feature_tabs.addTab(history_tab, icons.icon('history'), "History")
+        feature_tabs.add_page(history_tab, icons.icon('history'), "History")
 
         # Docker Export tab
         docker_tab = self._create_docker_export_tab(instance)
-        feature_tabs.addTab(self._scrollable(docker_tab), icons.icon('docker'), "Docker Export")
+        feature_tabs.add_page(self._scrollable(docker_tab), icons.icon('docker'), "Docker Export")
 
         def refresh_pages():
-            for page in (backup_tab, br_tab, docker_tab):
+            for page in (overview_tab, backup_tab, br_tab, docker_tab):
                 page.refresh()
 
         container.refresh_pages = refresh_pages
@@ -702,6 +713,14 @@ class MainWindow(QMainWindow):
                     feature_tabs.setCurrentIndex(index)
 
         container.show_page = show_page
+
+        def open_from_overview(name):
+            show_page(name)
+            if name == 'Logs':
+                show_errors()
+
+        overview_tab.open_requested.connect(open_from_overview)
+        container.overview = overview_tab
 
         return container
 
@@ -715,11 +734,184 @@ class MainWindow(QMainWindow):
         return area
 
     # =========================================================================
+    # Overview Tab
+    # =========================================================================
+
+    def _create_overview_tab(self, instance) -> OverviewPage:
+        """Create the tab that shows how the server and Odoo are doing."""
+        def read_status():
+            bench = OdooBench(conn_manager=self.instance_manager)
+            try:
+                return get_server_status(bench, get_backup_config(instance), instance)
+            finally:
+                bench.cleanup()
+
+        def load_backups():
+            overview = get_backup_overview(
+                self.instance_manager.list_instances(), self.instance_manager.get_backup_history(),
+                self.backup_directory,
+            )
+            try:
+                free = shutil.disk_usage(self.backup_directory).free
+            except OSError:
+                free = None  # The directory is created by the first backup
+            return (
+                overview.by_instance.get(instance['id'], BackupStatus()), not overview.error,
+                self.backup_warning_days, free,
+            )
+
+        page = OverviewPage(
+            instance, read_status, load_backups, lambda status: self._record_readings(instance, status)
+        )
+        page.neutralize_requested.connect(lambda database: self._neutralize(instance, database))
+        page.stuck_requested.connect(lambda: self._show_stuck_work(instance))
+        return page
+
+    def _show_stuck_work(self, instance):
+        """List the emails and queue jobs that failed or are waiting."""
+        def load():
+            bench = OdooBench(conn_manager=self.instance_manager)
+            try:
+                return get_stuck_work(bench, get_backup_config(instance))
+            finally:
+                bench.cleanup()
+
+        StuckWorkDialog(instance['name'], load, self).show()
+
+    def _find_neutralize_problem(self, instance) -> str:
+        """Get the reason why the database of a connection must not be neutralized, or an empty text.
+
+        instance is the connection as it was opened. It could have been edited since.
+        """
+        manager = self.instance_manager
+        current = manager.get_instance(instance['id'])
+        if not current or not is_same_database(current, instance):
+            return "This connection was changed. Close its tab and open it again first."
+        if theme.environment(current) not in TEST_ENVIRONMENTS:
+            return "This connection is not marked as a test copy, so its database is not changed."
+        if not current.get('allow_restore'):
+            return "This connection does not allow restores, so its database is not changed."
+        for listed in manager.list_instances():
+            other = manager.get_instance(listed['id'])
+            if other and is_same_database(other, current):
+                if theme.environment(other) == 'production':
+                    return f"{other['name']} is a production connection and uses the same database."
+                if self.running_operations.get(other['id']):
+                    return f"{self.running_operations[other['id']][0]} is still running for {other['name']}."
+        return ""
+
+    def _neutralize(self, instance, database):
+        """Neutralize the database of a test connection, after asking.
+
+        database is what the overview read from it.
+        """
+        problem = self._find_neutralize_problem(instance)
+        if problem:
+            QMessageBox.warning(self, "Cannot Neutralize", problem)
+            return
+
+        users = database.get('users')
+        lines = [
+            f"Connection: {instance['name']}", f"Database: {database_text(instance)}",
+            *([f"Users active in the last 24 hours: {users['lately']}"] if users else []),
+            "", "Will be switched off:",
+            *(f"  • {text}" for text, _ in list_live(database['live'])),
+            "", "This also:",
+            "  • deletes emails that are waiting or failed",
+            *(["  • cancels queue jobs that have not finished"] if database.get('queue') else []),
+            "  • removes API keys and saved passwords for outside services",
+            "  • adds [TEST] to the company names",
+            "  • makes the Enterprise license code invalid",
+            "", "It cannot be undone. Odoo should be restarted afterwards.", "", "Do you want to continue?",
+        ]
+        reply = QMessageBox.warning(
+            self, "Confirm Neutralize", "\n".join(lines),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        # The dialog can stay open for long
+        problem = self._find_neutralize_problem(instance)
+        if problem:
+            QMessageBox.warning(self, "Cannot Neutralize", problem)
+            return
+
+        label = "Neutralize"
+        instance_id = instance['id']
+        self.running_operations.setdefault(instance_id, []).append(label)
+
+        def update_page(is_running):
+            if instance_id in self.open_connections:
+                self.open_connections[instance_id]['tab'].overview.set_neutralizing(is_running)
+            self.dashboard.schedule_refresh()
+
+        def work():
+            """Neutralize and return the error message, if any."""
+            log_lines, errors = [], []
+
+            def log(message, level="info"):
+                log_lines.append(str(message))
+                if level == "error":
+                    errors.append(str(message))
+
+            bench = OdooBench(conn_manager=self.instance_manager, log_callback=log)
+            try:
+                is_done = bench.neutralize_database(get_backup_config(instance))
+            except Exception as e:
+                is_done = False
+                log(f"Error: {e}", "error")
+            finally:
+                bench.cleanup()
+            self.instance_manager.save_operation_log(
+                instance_id, 'neutralize', 'success' if is_done else 'failed', '\n'.join(log_lines)
+            )
+            return "" if is_done else '\n'.join(errors) or "Unknown error"
+
+        def finish(failure, error):
+            self.running_operations[instance_id].remove(label)
+            update_page(False)
+            if instance_id in self.open_connections:
+                self.open_connections[instance_id]['tab'].refresh_history()
+            if failure or error:
+                QMessageBox.critical(self, f"{label} Failed", failure or error)
+            else:
+                self._notify(
+                    f"{label} Complete", f"{instance['name']} is neutralized. Restart its Odoo if it is running.",
+                    show_files=False,
+                )
+
+        update_page(True)
+        # Belongs to the window, because closing the tab does not stop it
+        run_in_background(self, work, finish)
+
+    def _record_readings(self, instance, status) -> list:
+        """Save the sizes of today and return the trends as (name, Trend)."""
+        today = date.today()
+        sizes = []  # Name, source, used, total
+        if 'size' in status.database:
+            sizes.append(("Database", get_database_source(instance), status.database['size']['bytes'], None))
+        for health, host, name in (
+            (status.health, '' if instance.get('is_local') else instance.get('host'), "Disk"),
+            (status.database_server, instance.get('pg_ssh_host'), "Database server disk"),
+        ):
+            for disk in health.disks if health else []:
+                if 'system' in disk.uses or 'files' in disk.uses:
+                    source = f"disk {(host or '').strip().lower()}:{disk.mount}"
+                    # Counting reserved space as used, because Odoo cannot use it
+                    sizes.append((f"{name} {disk.mount}", source, disk.total - disk.free, disk.total))
+
+        trends = []
+        for name, source, used, total in sizes:
+            self.instance_manager.save_reading(source, today, used, total)
+            trends.append((name, get_trend(self.instance_manager.get_readings(source, today - timedelta(days=90)))))
+        return trends
+
+    # =========================================================================
     # Logs Tab
     # =========================================================================
 
     def _create_logs_tab(self, instance, executor) -> tuple:
-        """Create the logs tab. Returns the tab and a function that stops following."""
+        """Create the logs tab. Returns the tab, a function that stops following and one that shows the errors."""
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
@@ -836,7 +1028,13 @@ class MainWindow(QMainWindow):
         follow_timer.timeout.connect(show_new_lines)
         follow_check.toggled.connect(toggle_follow)
 
-        return tab, lambda: follow_check.setChecked(False)
+        def show_errors():
+            if not follow_check.isChecked():
+                lines_combo.setCurrentText('5000')
+                log_viewer.level_combo.setCurrentText('ERROR')
+                load_logs()
+
+        return tab, lambda: follow_check.setChecked(False), show_errors
 
     # =========================================================================
     # Database Tab

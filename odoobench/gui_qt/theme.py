@@ -299,6 +299,7 @@ QLabel[kind="muted"] { color: @muted; }
 QLabel[kind="running"] { color: @accent_text; font-weight: bold; }
 QLabel[kind="warning-heading"] { color: @warning; font-size: @size_large; font-weight: bold; }
 QLabel[kind="error"] { color: @error; }
+QLabel[kind="warning"] { color: @warning; }
 QLabel[kind="warning-banner"] {
     background-color: @danger_tint; color: @danger_text; border-left: 4px solid @danger;
     border-radius: 6px; padding: 10px; font-weight: bold;
@@ -309,6 +310,7 @@ QFrame#card { background-color: @surface; border: 1px solid @border; border-radi
 QFrame#card[attention="true"] {
     border-top-color: @warning; border-right-color: @warning; border-bottom-color: @warning;
 }
+QFrame#card[warn="true"] { border-color: @warning; }
 QFrame#toast {
     background-color: @raised; border: 1px solid @border; border-left: 4px solid @success; border-radius: 8px;
 }

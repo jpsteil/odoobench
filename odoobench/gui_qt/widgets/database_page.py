@@ -1,9 +1,8 @@
 """Page with an overview of a connection's database server."""
 
-import threading
 from typing import Callable, List
 
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSplitter,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
@@ -12,6 +11,7 @@ from PyQt6.QtWidgets import (
 from .. import icons, theme
 from ...core.backup_restore import format_file_size
 from ...db.odoo_connection_manager import is_same_database
+from .background import run_in_background
 from .environment import database_text
 
 _UNIT_BYTES = {'B': 1, 'kB': 1024, '8kB': 8192, 'MB': 1024 ** 2, 'GB': 1024 ** 3}
@@ -22,11 +22,6 @@ def format_setting(value: str, unit: str) -> str:
     if unit in _UNIT_BYTES and value.isdigit():
         return format_file_size(int(value) * _UNIT_BYTES[unit])
     return f"{value} {unit}".strip()
-
-
-class _TaskSignals(QObject):
-    """Brings the result of a background task to the main thread."""
-    finished = pyqtSignal(object, str)  # Result, error message
 
 
 class DatabasePage(QWidget):
@@ -169,20 +164,6 @@ class DatabasePage(QWidget):
         previous_status = self.status_label.text()
         self.status_label.setText(status)
 
-        # Not owned by this page, because its tab can be closed meanwhile
-        signals = _TaskSignals(self.window())
-
-        def work():
-            result, error = None, ""
-            try:
-                result = self._run_tool(task)
-            except Exception as e:
-                error = str(e) or type(e).__name__
-            try:
-                signals.finished.emit(result, error)
-            except RuntimeError:
-                pass  # The window was closed
-
         def finish(result, error):
             self.test_btn.setEnabled(True)
             self.load_btn.setEnabled(True)
@@ -192,13 +173,7 @@ class DatabasePage(QWidget):
             else:
                 show(result)
 
-        self._finish = finish
-        signals.finished.connect(self._on_finished)
-        signals.finished.connect(signals.deleteLater)
-        threading.Thread(target=work, daemon=True).start()
-
-    def _on_finished(self, result, error: str):
-        self._finish(result, error)
+        run_in_background(self, lambda: self._run_tool(task), finish)
 
     def _show_result(self, title: str, text: str, color: str):
         self.result_title.setText(title)

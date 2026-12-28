@@ -101,7 +101,7 @@ class OdooBench:
 
     def __init__(self, progress_callback=None, log_callback=None, conn_manager=None):
         self.timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.temp_dir = tempfile.mkdtemp(prefix="odoo_backup_")
+        self._temp_dir = None
         self.progress_callback = progress_callback
         self.log_callback = log_callback
         self.conn_manager = conn_manager
@@ -187,10 +187,18 @@ class OdooBench:
             "is_local": db_host in ["localhost", "127.0.0.1"],
         }
 
+    @property
+    def temp_dir(self):
+        """Directory for temporary files, created when it is first needed"""
+        if self._temp_dir is None:
+            self._temp_dir = tempfile.mkdtemp(prefix="odoo_backup_")
+        return self._temp_dir
+
     def cleanup(self):
         """Delete temporary files, which can include a full database dump"""
-        if hasattr(self, "temp_dir") and os.path.exists(self.temp_dir):
-            shutil.rmtree(self.temp_dir, ignore_errors=True)
+        temp_dir = getattr(self, "_temp_dir", None)
+        if temp_dir and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def __del__(self):
         self.cleanup()
@@ -1847,11 +1855,14 @@ class OdooBench:
             self.update_progress(85, "Neutralizing database...")
             
             # Imported here because the docker package imports this module
-            from ..docker.neutralize_sql import REMOVE_API_KEYS_SQL
+            from ..docker.neutralize_sql import CANCEL_QUEUE_JOBS_SQL, REMOVE_API_KEYS_SQL
 
             # Build the neutralization SQL queries
             # Using DO blocks to handle tables that might not exist (from optional modules)
             neutralize_sql = """
+            -- Do not wait forever for an Odoo that is using the database
+            SET LOCAL lock_timeout = '30s';
+
             -- Disable all outgoing mail servers and clear credentials
             UPDATE ir_mail_server
             SET active = false,
@@ -1978,7 +1989,7 @@ class OdooBench:
             
             # Execute in a single transaction, so a failure leaves nothing half done
             status, _, error = self._run_psql(
-                config, neutralize_sql + REMOVE_API_KEYS_SQL, single_transaction=True
+                config, neutralize_sql + CANCEL_QUEUE_JOBS_SQL + REMOVE_API_KEYS_SQL, single_transaction=True
             )
             if status != 0:
                 raise Exception(f"Neutralization queries failed: {error}")
@@ -2000,6 +2011,7 @@ class OdooBench:
             self.log("  ✓ Outgoing webhooks disabled", "info")
             self.log("  ✓ API keys removed", "info")
             self.log("  ✓ Email queue cleared", "info")
+            self.log("  ✓ Unfinished queue jobs cancelled", "info")
             self.log("  ✓ Website indexing disabled", "info")
             self.log("  ✓ Company names prefixed with [TEST]", "info")
             self.log("  ✓ Enterprise license neutralized", "info")
